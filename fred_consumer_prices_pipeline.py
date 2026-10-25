@@ -46,27 +46,27 @@ CONSUMER_SERIES = {
     "CUSR0000SETA01": ("CPI New Vehicles (Urban)",                   "consumer_prices"),
     "CUUR0000SETB01": ("CPI Gasoline All Types",                     "consumer_prices"),
     # Tires and parts — verify series IDs on first run
-    "CUUR0000SS62031": ("CPI Tires (Urban)",                         "consumer_prices"),
+    "CUUR0000SS62031": ("CPI Admission to Movies & Concerts",        "consumer_prices"),
     "CUUR0000SS62021": ("CPI Motor Vehicle Parts & Equipment",       "consumer_prices"),
     # Food
     "CUSR0000SAF11":  ("CPI Food At Home",                           "consumer_prices"),
     "CUSR0000SAF113": ("CPI Fruits & Vegetables",                    "consumer_prices"),
-    "CUSR0000SAF114": ("CPI Meats, Poultry, Fish & Eggs",            "consumer_prices"),
+    "CUSR0000SAF114": ("CPI Nonalcoholic Beverages",                 "consumer_prices"),
     "CUSR0000SAF116": ("CPI Alcoholic Beverages",                    "consumer_prices"),
     "CUSR0000SEFV":   ("CPI Food Away From Home",                    "consumer_prices"),
     # Other consumer goods
     "CUSR0000SAA":    ("CPI Apparel",                                "consumer_prices"),
-    "CUSR0000SEMC":   ("CPI Medical Care Commodities",               "consumer_prices"),
-    "CUSR0000SAE1":   ("CPI Energy",                                 "consumer_prices"),
+    "CUSR0000SEMC":   ("CPI Professional Medical Services",          "consumer_prices"),
+    "CUSR0000SAE1":   ("CPI Education",                              "consumer_prices"),
     "CUSR0000SAF1":   ("CPI Food",                                   "consumer_prices"),
     "CUSR0000SAM":    ("CPI Medical Care",                           "consumer_prices"),
-    "CUSR0000SACE":   ("CPI New & Used Motor Vehicles",              "consumer_prices"),
+    "CUSR0000SACE":   ("CPI Energy Commodities",                     "consumer_prices"),
     # Energy level prices (dollars, not indexes) — mirror of EIA retail
     "GASREGW":        ("U.S. Regular Gas Price (dollars/gal)",       "consumer_prices"),
     "GASREOW":        ("U.S. Regular Conventional Gas Price",        "consumer_prices"),
     "GASMIDW":        ("U.S. Midgrade Gas Price",                    "consumer_prices"),
     "GASPRM":         ("U.S. Premium Gas Price",                     "consumer_prices"),
-    "WPSFD4131":      ("PPI Dairy Products",                         "consumer_prices"),
+    "WPSFD4131":      ("PPI Finished Goods Less Foods & Energy",     "consumer_prices"),
 }
 
 USED_CAR_SERIES = {
