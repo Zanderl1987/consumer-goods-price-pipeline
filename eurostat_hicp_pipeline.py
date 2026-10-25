@@ -116,7 +116,7 @@ def parse_jsonstat(payload: dict) -> pd.DataFrame:
             coords[dim_id] = pos_to_code[dim_id][pos]
         rows.append({
             "geo": coords.get("geo"),
-            "coicop": coords.get(COICOP_DIM),
+            "coicop": coords.get(COICOP_DIM, coords.get("coicop")),
             "unit": coords.get("unit"),
             "date": coords.get("time"),
             "value": val,

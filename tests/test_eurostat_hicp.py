@@ -23,6 +23,23 @@ def test_parse_jsonstat_flattens_cube():
     assert df["value"].tolist() == [102.5, 103.0, 100.5, 101.0]
 
 
+def test_parse_jsonstat_reads_coicop18_dimension():
+    payload = {
+        "id": ["freq", "unit", "coicop18", "geo", "time"],
+        "size": [1, 1, 1, 1, 1],
+        "dimension": {
+            "freq": {"category": {"index": {"M": 0}}},
+            "unit": {"category": {"index": {"I15": 0}}},
+            "coicop18": {"category": {"index": {"TOTAL": 0}}},
+            "geo": {"category": {"index": {"EA": 0}}},
+            "time": {"category": {"index": {"2026-09": 0}}},
+        },
+        "value": {"0": 131.2},
+    }
+    df = parse_jsonstat(payload)
+    assert df["coicop"].tolist() == ["TOTAL"]
+
+
 def test_parse_jsonstat_handles_empty():
     assert parse_jsonstat({}).empty
     assert parse_jsonstat({"value": {}, "id": [], "size": []}).empty
