@@ -303,6 +303,13 @@ SCHEMAS: dict[str, dict] = {
         "critical_nn": ["country", "year", "inflation"],
         "date_col":    "year",
     },
+    "afdc_station_counts": {
+        "required":    ["snapshot_date", "country", "status", "total_stations"],
+        "critical_nn": ["snapshot_date", "country", "status", "total_stations",
+                        "count_elec", "count_e85", "count_cng", "count_lpg",
+                        "count_bd", "count_lng", "count_hy", "count_rd"],
+        "date_col":    "snapshot_date",
+    },
 }
 
 

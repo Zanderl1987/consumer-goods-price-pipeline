@@ -133,6 +133,7 @@ KEYS: dict[str, list[str]] = {
     "fred_consumer_prices":   ["series_id", "date"],
     "fred_used_cars":         ["series_id", "date"],
     "fred_cpi":               ["series_id", "date"],
+    "afdc_station_counts":    ["snapshot_date", "country"],
 }
 
 

@@ -281,6 +281,14 @@ PIPELINES: list[PipelineSpec] = [
         backfill_args=["--backfill"],
         timeout=300,
     ),
+    PipelineSpec(
+        name="afdc_station_counts",
+        file="afdc_stations_pipeline.py",
+        desc="AFDC alt-fuel station counts by fuel type, monthly snapshot (keyless, DEMO_KEY)",
+        stage=1,
+        tables=["afdc_station_counts"],
+        timeout=120,
+    ),
     # ── Stage 3 - Derived ────────────────────────────────────────────────────
     # Reserved for basket/aggregate builders as data accumulates.
     #

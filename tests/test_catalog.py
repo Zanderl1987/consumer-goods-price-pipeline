@@ -48,6 +48,7 @@ EXPECTED_TABLES = [
     "fred_used_cars",
     "fred_cpi",
     "apininja_inflation",
+    "afdc_station_counts",
 ]
 
 

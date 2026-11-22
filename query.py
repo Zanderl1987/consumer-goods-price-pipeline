@@ -104,6 +104,7 @@ CATALOG: dict[str, str] = {
     "ers_veg_trade":           _glob("ers/ers_veg_trade/**/*.parquet"),
     # ── FEWS NET food-insecure market prices ──────────────────────────────
     "fews_net_food_prices":    _glob("fews_net/**/*.parquet"),
+    "afdc_station_counts":     _glob("afdc/afdc_station_counts/**/*.parquet"),
 }
 
 
