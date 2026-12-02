@@ -95,6 +95,18 @@ def ols(X: pd.DataFrame, y: pd.Series) -> OlsFit:
     )
 
 
+def hc1_cov(X: pd.DataFrame, y: pd.Series, fit: OlsFit) -> np.ndarray:
+    """Heteroskedasticity-robust (HC1) covariance of the OLS coefficients, in the column order of X.
+
+    n / (n - k) * (X'X)^-1 X' diag(e^2) X (X'X)^-1, with e the residuals of fit.
+    """
+    a = X.to_numpy(float)
+    e = y.to_numpy(float) - a @ np.array([fit.coef[c] for c in X.columns])
+    n, k = a.shape
+    inv = np.linalg.pinv(a.T @ a)
+    return n / (n - k) * inv @ ((a.T * e ** 2) @ a) @ inv
+
+
 def bic(fit: OlsFit) -> float:
     return fit.n * np.log(fit.rss / fit.n) + fit.k * np.log(fit.n)
 

@@ -13,6 +13,7 @@ from passthrough import (
     best_lag_corr,
     bic,
     ecm_frame,
+    hc1_cov,
     ols,
     select_lag,
     simulate_curve,
@@ -181,3 +182,19 @@ def test_select_lag_fits_every_lag_on_the_same_rows(monkeypatch):
     df = _synthetic(_symmetric_coef(2), 2, n=300)
     select_lag(df, max_lag=5)
     assert len(ns) == 5 and len(set(ns)) == 1
+
+
+def test_hc1_cov_matches_hand_computed_example():
+    X = pd.DataFrame({"const": [1.0, 1.0, 1.0, 1.0], "g": [0.0, 0.0, 1.0, 1.0]})
+    y = pd.Series([1.0, 3.0, 2.0, 6.0])
+    fit = ols(X, y)
+    # beta = (2, 2), residuals (-1, 1, -2, 2), (X'X)^-1 = [[.5, -.5], [-.5, 1]],
+    # X' diag(e^2) X = [[10, 8], [8, 8]], n / (n - k) = 2
+    assert np.allclose(hc1_cov(X, y, fit), [[1.0, -1.0], [-1.0, 5.0]], atol=1e-12, rtol=0)
+    assert np.allclose(fit.rss / (fit.n - fit.k) * np.linalg.inv(X.T @ X), [[2.5, -2.5], [-2.5, 5.0]])
+
+
+def test_hc1_cov_follows_the_column_order_of_X():
+    X = pd.DataFrame({"g": [0.0, 0.0, 1.0, 1.0], "const": [1.0, 1.0, 1.0, 1.0]})
+    y = pd.Series([1.0, 3.0, 2.0, 6.0])
+    assert np.allclose(hc1_cov(X, y, ols(X, y)), [[5.0, -1.0], [-1.0, 1.0]], atol=1e-12, rtol=0)

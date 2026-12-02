@@ -62,10 +62,10 @@ import os
 import sys
 import time
 from datetime import datetime, timezone
+from statistics import NormalDist
 
 import numpy as np
 import pandas as pd
-import plotly.express as px
 import plotly.graph_objects as go
 import plotly.io as pio
 from plotly.subplots import make_subplots
@@ -115,9 +115,15 @@ def land(sdf: SparkDF, name: str, comment: str, cluster_by: list[str] | None = N
     TABLES.add(name)
     if WRITE_DELTA:
         w = sdf.write.mode("overwrite").option("overwriteSchema", "true")
+        alter_cluster = False
         if cluster_by:
-            w = w.clusterBy(*cluster_by)
+            try:
+                w = w.clusterBy(*cluster_by)
+            except AttributeError:  # DataFrameWriter.clusterBy is missing on older Serverless clients
+                alter_cluster = True
         w.saveAsTable(N(name))
+        if alter_cluster:
+            spark.sql(f"ALTER TABLE {N(name)} CLUSTER BY ({', '.join(cluster_by)})")
         spark.sql(f"COMMENT ON TABLE {N(name)} IS '{comment.replace(chr(39), chr(39) * 2)}'")
     elif ON_DATABRICKS:
         sdf.createOrReplaceTempView(name)
@@ -413,7 +419,6 @@ fs = sql("""
 """).toPandas()
 table(fs)
 assert (fs["months"] == fs["distinct_months"]).all(), "gold_farm_shelf has duplicate months"
-assert "tomatoes" not in set(fs["pair"]), "tomatoes (47 USDA points) must not reach gold_farm_shelf"
 assert set(fs["pair"]) == set(PAIRS) - set(few["pair"]), "gold_farm_shelf pairs differ from the >= 48-point rule"
 
 # COMMAND ----------
@@ -434,8 +439,9 @@ assert set(fs["pair"]) == set(PAIRS) - set(few["pair"]), "gold_farm_shelf pairs 
 # MAGIC
 # MAGIC **L, the number of past weeks, is chosen once and then frozen.** It is the L from 1 to 8 with the lowest
 # MAGIC BIC (a fit score that charges for each extra term) on US-average weeks before 2010 only, every L scored on
-# MAGIC the same weeks. The same L is then used for every area and every sample split, so the result cannot come
-# MAGIC from picking the lag that suits it.
+# MAGIC the same weeks. The same L is then used for every area and every sample split, so L was not picked to suit
+# MAGIC the result. That does not make the result hold at other lags: section 6 reruns the test at every L from 1 to 8
+# MAGIC and shows where it passes and where it does not.
 
 # COMMAND ----------
 
@@ -611,11 +617,14 @@ def r_squared(a):
     return 1 - REF[a].rss / float(((y - y.mean()) ** 2).sum())
 
 
+HC1_SE = {a: dict(zip(FEATS, np.sqrt(np.diag(passthrough.hc1_cov(ROWS[a][FEATS], ROWS[a]["dr"], REF[a])))))
+          for a in AREAS}
 fit_tab = pd.DataFrame([{
     "area": AREAS[a][0], "duoarea": a, "weeks": REF[a].n, "first_week": ROWS[a]["obs_date"].min().strftime("%Y-%m-%d"),
     "R2": r_squared(a), "phi (long run)": LONG_RUN[a].phi, "alpha": LONG_RUN[a].alpha,
-    "ect_1": COEF[a]["ect_1"], "ect_1 se": REF[a].se["ect_1"]} for a in AREAS])
+    "ect_1": COEF[a]["ect_1"], "ect_1 se (robust HC1)": HC1_SE[a]["ect_1"]} for a in AREAS])
 table(fit_tab.round(4))
+print("standard errors: robust (HC1), because weekly pump price changes are far noisier in some weeks than others")
 
 # COMMAND ----------
 
@@ -631,6 +640,14 @@ table(fit_tab.round(4))
 # MAGIC there, and the curve is the share of the eventual pump move reached by each week. An area whose fit has
 # MAGIC no pull back to the long run (`ect_1` outside -2 to 0, or phi <= 0) shows "no convergence" instead of
 # MAGIC weeks, and counts as not faster. The verdict is printed first, whatever it is.
+# MAGIC
+# MAGIC **Does it depend on L?** The verdict above uses the pre-registered L. Right after it, the same test is rerun
+# MAGIC with every L from 1 to 8 (all areas and both halves refitted each time). This does not replace the verdict;
+# MAGIC it shows whether the verdict would survive a different, equally reasonable lag choice.
+# MAGIC
+# MAGIC **Intervals.** Week-to-week pump price changes are much noisier in some weeks than others, so the intervals
+# MAGIC use robust (HC1) standard errors rather than the textbook ones, which would be too narrow. Coefficients are
+# MAGIC drawn from that covariance; the long-run phi is held fixed.
 
 # COMMAND ----------
 
@@ -655,9 +672,9 @@ def converges(coef, phi):
     return -2 < coef["ect_1"] < 0 and phi > 0
 
 
-def week2_gap(coef, phi):
-    rise = passthrough.simulate_curve(coef, L, phi, +SHOCK, HORIZON)
-    fall = passthrough.simulate_curve(coef, L, phi, -SHOCK, HORIZON)
+def week2_gap(coef, phi, lags=L):
+    rise = passthrough.simulate_curve(coef, lags, phi, +SHOCK, HORIZON)
+    fall = passthrough.simulate_curve(coef, lags, phi, -SHOCK, HORIZON)
     return rise, fall, float(rise[GAP_WEEK] - fall[GAP_WEEK]) if converges(coef, phi) else float("nan")
 
 
@@ -672,7 +689,7 @@ for a in AREAS:
                        ("2010 on", FRAMES[a][FRAMES[a]["obs_date"] >= "2010-01-01"])]:
         X, y, lr = passthrough.ecm_frame(part[["retail", "wholesale"]], L)
         f = passthrough.ols(X, y)
-        HALF_FITS[a, half] = (f, lr, X)
+        HALF_FITS[a, half] = (f, lr, X, y)
         stab_rows.append({"duoarea": a, "area": AREAS[a][0], "half": half, "weeks": f.n,
                           "converges": converges(f.coef, lr.phi), "gap": week2_gap(f.coef, lr.phi)[2]})
 stab = pd.DataFrame(stab_rows)
@@ -681,11 +698,10 @@ HALF_GAP = (float(nus_halves["before 2010"]), float(nus_halves["2010 on"]))
 VERDICT = passthrough.asymmetry_verdict(AREA_GAP, HALF_GAP, need=7)
 
 
-def gap_uncertainty(fit, lr, X, draws=2000, seed=0):
-    """90% interval and P(gap > 0) for the week-2 gap, drawing coefficients from N(beta, OLS covariance)."""
+def gap_uncertainty(fit, lr, X, y, draws=2000, seed=0):
+    """90% interval and P(gap > 0) for the week-2 gap, coefficients drawn from N(beta, HC1 covariance), phi fixed."""
     cols = list(X.columns)
-    a = X.to_numpy(float)
-    cov = fit.rss / (fit.n - fit.k) * np.linalg.pinv(a.T @ a)
+    cov = passthrough.hc1_cov(X, y, fit)
     beta = np.array([fit.coef[c] for c in cols])
     gaps = []
     for b in np.random.default_rng(seed).multivariate_normal(beta, cov, size=draws):
@@ -700,7 +716,7 @@ def gap_uncertainty(fit, lr, X, draws=2000, seed=0):
 HALF_CI = {half: gap_uncertainty(*HALF_FITS["NUS", half]) for half in ("before 2010", "2010 on")}
 for half, (lo, hi, p_pos) in HALF_CI.items():
     print(f"US-average week-2 gap, {half}: 90% interval {pp(lo)} to {pp(hi)}, P(gap > 0) = {p_pos:.2f} "
-          "(2,000 coefficient draws from the half's OLS covariance, seed 0)")
+          "(2,000 coefficient draws, seed 0; robust (HC1) errors; long-run phi held fixed)")
 
 
 reasons = []
@@ -714,15 +730,83 @@ if not VERDICT.halves_same_sign:
 
 def describe_half(half):
     lo, hi, p_pos = HALF_CI[half]
-    zero = ", about zero" if lo < 0 < hi else ""
+    zero = ", so zero is inside the interval" if lo < 0 < hi else ""
     label = half if half == "before 2010" else "from 2010 on"
     return f"{pp(HALF_GAP[0 if half == 'before 2010' else 1])} {label} (90% interval {pp(lo)} to {pp(hi)}, P(gap > 0) {p_pos:.2f}{zero})"
 
 
+def verdict_at(lags):
+    """The same test rerun with another lag length: every area and both US halves refitted."""
+    gaps = {}
+    for a in AREAS:
+        X, y, lr = passthrough.ecm_frame(FRAMES[a][["retail", "wholesale"]], lags)
+        gaps[a] = week2_gap(passthrough.ols(X, y).coef, lr.phi, lags)[2]
+    halves = []
+    for part in (FRAMES["NUS"][FRAMES["NUS"]["obs_date"] < "2010-01-01"],
+                 FRAMES["NUS"][FRAMES["NUS"]["obs_date"] >= "2010-01-01"]):
+        X, y, lr = passthrough.ecm_frame(part[["retail", "wholesale"]], lags)
+        halves.append(week2_gap(passthrough.ols(X, y).coef, lr.phi, lags)[2])
+    v = passthrough.asymmetry_verdict(gaps, tuple(halves), need=7)
+    return {"L": lags, "pre-registered": "yes" if lags == L else "", "areas faster at week 2": v.n_faster,
+            "US gap before 2010": halves[0], "US gap 2010 on": halves[1], "halves same sign": v.halves_same_sign,
+            "rule passes": v.passed}
+
+
+def lag_list(ls):
+    """[1, 3, 4, 5, 8] -> 'L = 1, 3-5 and 8'."""
+    runs = []
+    for x in sorted(ls):
+        if runs and x == runs[-1][-1] + 1:
+            runs[-1].append(x)
+        else:
+            runs.append([x])
+    parts = []
+    for r in runs:
+        parts += [f"{r[0]}-{r[-1]}"] if len(r) > 2 else [str(x) for x in r]
+    if not parts:
+        return "no L"
+    return "L = " + (parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1])
+
+
+def sign_groups(col):
+    """How a gap column splits by sign across L, e.g. 'positive at L = 2 (+0.2 pp) and negative at L = 1, 3-8 (...)'."""
+    out = []
+    for word, mask in [("positive", SENS[col] > 0), ("negative", SENS[col] < 0), ("no convergence", SENS[col].isna())]:
+        g = SENS[mask]
+        if g.empty:
+            continue
+        vals = g[col].dropna()
+        rng = ("" if vals.empty else f" ({pp(vals.iloc[0])})" if len(vals) == 1
+               else f" ({pp(vals.min())} to {pp(vals.max())})")
+        out.append(f"{word} at {'every L' if len(g) == len(SENS) else lag_list(g['L'])}{rng}")
+    return " and ".join(out)
+
+
+SENS = pd.DataFrame([verdict_at(lag) for lag in range(1, 9)])
+own = SENS[SENS["L"] == L].iloc[0]
+assert (own["areas faster at week 2"] == VERDICT.n_faster and own["rule passes"] == VERDICT.passed
+        and own["halves same sign"] == VERDICT.halves_same_sign), "the L sensitivity rerun disagrees with the verdict"
+pass_L = SENS.loc[SENS["rule passes"], "L"].tolist()
+same_L = SENS.loc[SENS["halves same sign"], "L"].tolist()
+nf_min, nf_max = int(SENS["areas faster at week 2"].min()), int(SENS["areas faster at week 2"].max())
+many_L = SENS.loc[SENS["areas faster at week 2"] >= 7, "L"].tolist()
+robust = (f"Rerun with every L from 1 to 8, the rule passes at {lag_list(pass_L)} ({len(pass_L)} of {len(SENS)} lag lengths). "
+          f"The pre-2010 US gap is {sign_groups('US gap before 2010')}, so the two halves agree in sign at "
+          f"{'every L' if len(same_L) == len(SENS) else lag_list(same_L)}. "
+          + (f"Rises are ahead of falls at week {GAP_WEEK} in at least {nf_min} of {VERDICT.n_areas} areas at every L"
+             if nf_min >= 7 else
+             f"Rises are ahead at week {GAP_WEEK} in 7 or more of {VERDICT.n_areas} areas at {lag_list(many_L)}, "
+             f"in as few as {nf_min} elsewhere")
+          + f", and the 2010-on US gap is {sign_groups('US gap 2010 on')}.")
+
+
 pre_zero, post_zero = [HALF_CI[h][0] < 0 < HALF_CI[h][1] for h in ("before 2010", "2010 on")]
 cross = fall_ahead_from(*CURVES["NUS"]) if CONVERGED["NUS"] else None
+narrow = " narrowly" if (pre_zero or post_zero) else ""
 if VERDICT.passed:
-    headline = "Pre-registered test: passed, narrowly" if (pre_zero or post_zero) else "Pre-registered test: passed"
+    headline = (f"Pre-registered test: passed{narrow}, and only at L = {L}" if pass_L == [L]
+                else f"Pre-registered test: passed{narrow}, at every L from 1 to 8" if len(pass_L) == len(SENS)
+                else f"Pre-registered test: passed{narrow} at L = {L}, and at {len(pass_L) - 1} of the other {len(SENS) - 1} lags")
     lead = (f"Rises lead falls only through week {cross - 1}: " if cross is not None else "")
     where = (" So the asymmetry shows up from 2010 on, not before." if pre_zero and not post_zero
              else " So the asymmetry shows up before 2010, not after." if post_zero and not pre_zero else "")
@@ -730,7 +814,7 @@ if VERDICT.passed:
                 f"{VERDICT.n_areas} areas (the rule needs 7). The US-average gap is {describe_half('before 2010')} and "
                 f"{describe_half('2010 on')}." + where)
 else:
-    headline = "Rockets and feathers: the pre-registered test FAILED"
+    headline = "Rockets and feathers: the pre-registered test FAILED" + (f" (it passes at {lag_list(pass_L)})" if pass_L else "")
     sentence = ("The asymmetry is not established by the rule fixed before fitting: " + "; and ".join(reasons) + ". "
                 "The rule is not changed after seeing this result.")
 
@@ -748,11 +832,16 @@ color = POS if VERDICT.passed else NEG
 html(f"<div style='font-family:system-ui,sans-serif;border-left:6px solid {color};padding:12px 18px;background:{SURFACE};"
      f"border-radius:6px'><div style='font-size:22px;font-weight:700;color:{color}'>{headline}</div>"
      f"<div style='font-size:15px;color:{INK};margin-top:6px'>{sentence}</div>"
+     f"<div style='font-size:15px;color:{INK};margin-top:6px'>{robust}</div>"
      f"<div style='font-size:14px;color:{INK2};margin-top:8px'>{after}</div></div>")
 print(f"VERDICT: passed={VERDICT.passed} | areas faster at week {GAP_WEEK}: {VERDICT.n_faster}/{VERDICT.n_areas} (need 7) | "
       f"US halves same sign: {VERDICT.halves_same_sign} (before 2010 {pp(HALF_GAP[0])}, 2010 on {pp(HALF_GAP[1])}) | "
       f"L={L} | engine: {ENGINE}")
 print(headline + ". " + sentence)
+print(f"The same test at every lag length L from 1 to 8 (the verdict above is the pre-registered L = {L}):")
+table(SENS.assign(**{c: SENS[c].map(pp) for c in ("US gap before 2010", "US gap 2010 on")},
+                  **{"areas faster at week 2": SENS["areas faster at week 2"].map(lambda n: f"{n} of {VERDICT.n_areas}")}))
+print(robust)
 if after:
     print(after)
 
@@ -766,6 +855,16 @@ def fmt_weeks(w):
 nus_rise, nus_fall = CURVES["NUS"]
 wk = {(d, lv): passthrough.weeks_to(c, lv) for d, c in [("rise", nus_rise), ("fall", nus_fall)] for lv in (0.5, 0.9)}
 lr_cents = LONG_RUN["NUS"].phi * 10
+ect = COEF["NUS"]["ect_1"]
+half_life = math.log(0.5) / math.log(1 + ect) if -1 < ect < 0 else None
+PULL_WEAK = half_life is not None and half_life > 8
+PULL_WORD = "weak" if PULL_WEAK else "not weak"
+
+
+def in_weeks(w):
+    return f"{w} weeks" if w is not None else f"more than {HORIZON - 1} weeks"
+
+
 if CONVERGED["NUS"]:
     tiles([("10-cent rise: 50% at the pump", fmt_weeks(wk["rise", 0.5]), f"weeks after the move (0 = same week), of {lr_cents:.1f} cents"),
            ("10-cent fall: 50% at the pump", fmt_weeks(wk["fall", 0.5]), f"weeks after the move, of {lr_cents:.1f} cents"),
@@ -774,17 +873,38 @@ if CONVERGED["NUS"]:
            ("long-run pass-through", f"{lr_cents:.1f} cents", "of a 10-cent wholesale move (phi x 10)")])
     print(f"US average: weeks to 50% rise/fall {fmt_weeks(wk['rise', 0.5])}/{fmt_weeks(wk['fall', 0.5])}, "
           f"90% rise/fall {fmt_weeks(wk['rise', 0.9])}/{fmt_weeks(wk['fall', 0.9])}, long run {lr_cents:.2f} cents per 10")
-    ect = COEF["NUS"]["ect_1"]
-    half_life = math.log(0.5) / math.log(1 + ect)
     half_r90 = {}
     for half in ("before 2010", "2010 on"):
-        f, lr, _ = HALF_FITS["NUS", half]
+        f, lr, *_ = HALF_FITS["NUS", half]
         r90 = passthrough.weeks_to(passthrough.simulate_curve(f.coef, L, lr.phi, +SHOCK, HORIZON), 0.9)
         half_r90[half] = f"{r90} weeks" if r90 is not None else f"not within {HORIZON} weeks"
-    tail = (f"Why a rise is slow to finish: the pull back to the long run is weak (ect_1 = {ect:.3f}, so whatever gap "
-            f"is left halves only every {half_life:.0f} weeks), and 100% here means the full long-run move of "
-            f"{lr_cents:.1f} cents, more than the 10-cent wholesale step. Refitted with each half's own long run, a rise "
-            f"reaches 90% in {half_r90['before 2010']} before 2010 and {half_r90['2010 on']} from 2010 on.")
+    phi_us = LONG_RUN["NUS"].phi
+    r90, f90 = wk["rise", 0.9], wk["fall", 0.9]
+    pull = (f"the pull back to the long run is {PULL_WORD} (ect_1 = {ect:.3f}"
+            + (f", so whatever gap is left halves {'only ' if PULL_WEAK else ''}every {half_life:.0f} weeks)" if half_life else ")"))
+    scale = (f"100% here means the full long-run move of {lr_cents:.1f} cents, "
+             f"{'more than' if phi_us > 1 else 'less than' if phi_us < 1 else 'the same as'} the 10-cent wholesale step")
+    w_rise = ", ".join(f"{COEF['NUS'][f'dr_pos_{j}']:.2f}" for j in range(1, L + 1))
+    w_fall = ", ".join(f"{COEF['NUS'][f'dr_neg_{j}']:.2f}" for j in range(1, L + 1))
+    swapped = {**COEF["NUS"], **{f"dr_neg_{j}": COEF["NUS"][f"dr_pos_{j}"] for j in range(1, L + 1)}}
+    f90_swapped = passthrough.weeks_to(passthrough.simulate_curve(swapped, L, phi_us, -SHOCK, HORIZON), 0.9)
+    momentum = f90_swapped is None or (f90 is not None and f90_swapped > f90)
+    if r90 is None or (f90 is not None and f90 < r90):
+        causes = ([pull] if PULL_WEAK else []) + ([scale] if phi_us > 1 else [])
+        tail = ("Why a rise is slow to finish: " + ", and ".join(causes) + "." if causes
+                else f"A rise is slower to finish than a fall; {pull}, and {scale}.")
+        tail += (f" A fall faces the same pull (the same ect_1) but reaches 90% in {in_weeks(f90)}, against {in_weeks(r90)} "
+                 f"for a rise. The difference is momentum in the pump price: the weights on the last {L} weeks' pump falls "
+                 f"are {w_fall}, against {w_rise} for pump rises, so a fall keeps carrying into the next weeks"
+                 if momentum else
+                 f" A fall reaches 90% in {in_weeks(f90)}, against {in_weeks(r90)} for a rise. The weights on the last {L} "
+                 f"weeks' pump falls ({w_fall}) and rises ({w_rise}) do not explain that difference")
+        tail += (f". Given the rise weights instead, a fall would take {in_weeks(f90_swapped)} to reach 90%." if momentum
+                 else f" (with the rise weights, a fall would take {in_weeks(f90_swapped)}).")
+    else:
+        tail = f"A rise reaches 90% in {in_weeks(r90)} and a fall in {in_weeks(f90)}; {pull}, and {scale}."
+    tail += (f" Refitted with each half's own long run, a rise reaches 90% in {half_r90['before 2010']} before 2010 and "
+             f"{half_r90['2010 on']} from 2010 on.")
     html(f"<p style='font-family:system-ui,sans-serif;font-size:14px;color:{INK2};max-width:900px'>{tail}</p>")
     print(tail)
 else:
@@ -911,7 +1031,7 @@ if mlflow is not None:
                            "shock_usd": SHOCK, "horizon_weeks": HORIZON, "gap_week": GAP_WEEK, "areas_needed": 7,
                            "hf_revision": HF_SHA, "verdict_passed": VERDICT.passed, "verdict_n_faster": VERDICT.n_faster,
                            "verdict_n_areas": VERDICT.n_areas, "verdict_halves_same_sign": VERDICT.halves_same_sign})
-        metrics = {"verdict_n_faster": VERDICT.n_faster, "half_gap_before_2010": HALF_GAP[0],
+        metrics = {"verdict_n_faster": VERDICT.n_faster, "n_lags_rule_passes": len(pass_L), "half_gap_before_2010": HALF_GAP[0],
                    "half_gap_2010_on": HALF_GAP[1], "nus_long_run_cents_per_10": lr_cents}
         if MAX_REL_DIFF is not None:
             metrics["max_rel_coef_diff_spark_vs_numpy"] = MAX_REL_DIFF
@@ -922,6 +1042,7 @@ if mlflow is not None:
         mlflow.log_figure(AREA_CURVE_FIG, "area_passthrough_curves.html")
         mlflow.log_text(bic_tab.to_csv(index=False), "lag_choice_bic.csv")
         mlflow.log_text(stab.to_csv(index=False), "stability_by_half.csv")
+        mlflow.log_text(SENS.to_csv(index=False), "lag_sensitivity.csv")
 
         for a in AREAS:
             with mlflow.start_run(run_name=f"area_{a}", nested=True):
@@ -932,7 +1053,8 @@ if mlflow is not None:
                 mlflow.log_metrics({k: float(v) for k, v in m.items() if v == v})
                 coef_csv = pd.DataFrame({"term": FEATS, "coef": [COEF[a][c] for c in FEATS],
                                          "numpy_coef": [REF[a].coef[c] for c in FEATS],
-                                         "numpy_se": [REF[a].se[c] for c in FEATS]})
+                                         "numpy_se": [REF[a].se[c] for c in FEATS],
+                                         "hc1_se": [HC1_SE[a][c] for c in FEATS]})
                 mlflow.log_text(coef_csv.to_csv(index=False), f"coefficients_{a}.csv")
 
         model = GasPassthroughModel(COEF["NUS"], L, LONG_RUN["NUS"].phi)
@@ -964,10 +1086,12 @@ if mlflow is not None:
 # MAGIC how many months later? Only pairs with at least 48 monthly USDA points are in `gold_farm_shelf`
 # MAGIC (section 3 applied that rule). With about five years per pair this describes what happened; it does not
 # MAGIC test cause.
-# MAGIC - **Indexed paths.** Farm and shelf price per pair, each set to 100 in January 2021 (the first month on or
-# MAGIC   after it if that one is missing), so items with different units share one scale.
+# MAGIC - **Indexed paths.** Farm and shelf price per pair, each set to 100 in the first month on or after January 2021
+# MAGIC   that the pair has, so items with different units share one scale.
 # MAGIC - **Best lag.** The month-to-month change in the log farm price, shifted back k months (0 to 6), against the
-# MAGIC   change in the log shelf price. The k with the highest correlation r is reported, with the months used (n).
+# MAGIC   change in the log shelf price. The k with the highest correlation r is reported, with the months used (n),
+# MAGIC   but only when r is at least 2/sqrt(n); below that, chance alone could produce it, and the table says
+# MAGIC   "no clear lag".
 # MAGIC - **Farm share, eggs only.** USDA and BLS both price eggs in dollars per dozen, so farm price divided by
 # MAGIC   shelf price is meaningful. The other pairs use different units (cwt, bushel or box against pounds), so no
 # MAGIC   share is computed for them.
@@ -1003,35 +1127,48 @@ for i, p in enumerate(FS_PAIRS):
                     showlegend=i == 0, hovertemplate="%{x|%b %Y}: %{y:.0f}<extra>shelf</extra>", row=r, col=c)
     fig.add_hline(y=100, line=dict(color=AXIS, dash="dot", width=1), row=r, col=c)
 fig.update_annotations(font_size=12)
-fig.update_layout(title="Farm price and shelf price, indexed (January 2021 = 100)")
+fig.update_layout(title="Farm price and shelf price, indexed (first month on or after January 2021 = 100)")
 show(fig, height=190 * n_rows + 100,
      subtitle=f"Monthly, about {N_MONTHS} months per pair ({fsp['obs_month'].min():%b %Y} to {fsp['obs_month'].max():%b %Y}): "
-              "descriptive, not causal. Each line is divided by its own January 2021 value.")
+              "descriptive, not causal. Each line is divided by its own value in the first month on or after January 2021.")
 
 # COMMAND ----------
 
+MAX_K = 6
+Z_TRIES = NormalDist().inv_cdf(1 - 0.05 / 2 / (MAX_K + 1))
 lag_rows = []
 for p in FS_PAIRS:
     g = fsp[fsp["pair"] == p].set_index("obs_month").sort_index()
-    best = passthrough.best_lag_corr(g["farm_price"], g["retail_price"], max_lag=6)
+    best = passthrough.best_lag_corr(g["farm_price"], g["retail_price"], max_lag=MAX_K)
     if best is None:
-        lag_rows.append({"pair": p, "k (months)": None, "r": None, "n": 0})
+        lag_rows.append({"pair": p, "k (months)": None, "r": None, "n": 0, "noise bar 2/sqrt(n)": None,
+                         "best lag": "no usable months", f"clears {Z_TRIES:.1f}/sqrt(n)": False})
     else:
-        lag_rows.append({"pair": p, "k (months)": best[0], "r": round(best[1], 3), "n": best[2]})
+        k, r, n = best
+        bar = 2 / math.sqrt(n)
+        lag_rows.append({"pair": p, "k (months)": k, "r": round(r, 4), "n": n, "noise bar 2/sqrt(n)": round(bar, 4),
+                         "best lag": (f"{k} month" + ("" if k == 1 else "s")) if r >= bar else "no clear lag",
+                         f"clears {Z_TRIES:.1f}/sqrt(n)": bool(r >= Z_TRIES / math.sqrt(n))})
 lag_tab = pd.DataFrame(lag_rows)
 table(lag_tab)
 for row in lag_rows:
     print(f"best lag {row['pair']}: " + ("no usable months" if row["k (months)"] is None
-                                         else f"k = {int(row['k (months)'])} months, r = {row['r']:.3f}, n = {row['n']}"))
+                                         else f"{row['best lag']} (k = {int(row['k (months)'])}, r = {row['r']:.4f}, "
+                                              f"n = {row['n']}, noise bar 2/sqrt(n) = {row['noise bar 2/sqrt(n)']:.4f})"))
 
 ok = lag_tab.dropna(subset=["k (months)"])
 if len(ok):
     top = ok.sort_values("r", ascending=False).iloc[0]
+    unclear = ok[ok["best lag"] == "no clear lag"]["pair"].tolist()
+    n_strict = int(ok[f"clears {Z_TRIES:.1f}/sqrt(n)"].sum())
     html(f"<p style='font-family:system-ui,sans-serif;font-size:14px;color:{INK2};max-width:900px'>"
          f"k is how many months earlier the farm price change is matched to a shelf price change; r is their correlation "
-         f"(1 = move together, 0 = unrelated). The strongest link is {top['pair']} (r = {top['r']:.2f} at k = "
-         f"{int(top['k (months)'])}); {int((ok['r'] < 0.3).sum())} of {len(ok)} pairs have r below 0.3. "
-         f"Each r rests on about {int(ok['n'].median())} monthly changes, so small differences between pairs are not meaningful.</p>")
+         f"(1 = move together, 0 = unrelated). With n monthly changes, two unrelated series give an r below 2/sqrt(n) "
+         f"(about {2 / math.sqrt(ok['n'].median()):.2f} here) about 95% of the time, so a best lag is shown only when r "
+         f"clears that bar; otherwise the table says \"no clear lag\" ({', '.join(unclear) or 'none'}: "
+         f"{len(unclear)} of {len(ok)} pairs). Taking the best of {MAX_K + 1} lags raises the bar further: allowing for "
+         f"{MAX_K + 1} tries (Bonferroni) it is about {Z_TRIES:.1f}/sqrt(n), which {n_strict} of {len(ok)} pairs clear. "
+         f"The strongest link is {top['pair']} (r = {top['r']:.2f} at k = {int(top['k (months)'])}).</p>")
 
 # COMMAND ----------
 
@@ -1114,18 +1251,20 @@ assert fn_weeks == expected, f"SQL answer {fn_weeks} differs from the python cur
 
 summary_lines = [
     f"Test: {headline}. {sentence}",
+    f"Lag sensitivity: {robust}",
     f"Long run: a 10-cent wholesale move ends as {lr_cents:.1f} cents at the pump (US average).",
 ]
 if CONVERGED["NUS"]:
-    summary_lines.append(f"Error correction: weak (ect_1 = {COEF['NUS']['ect_1']:.3f}, half-life {half_life:.0f} weeks).")
+    summary_lines.append(f"Error correction: {PULL_WORD} (ect_1 = {ect:.3f}"
+                         + (f", half-life {half_life:.0f} weeks)." if half_life else ")."))
 for line in summary_lines:
     print(line)
 
 CLOSING = f"""
 <div style='font-family:system-ui,sans-serif;font-size:14px;color:{INK};max-width:900px;line-height:1.5'>
 <h3 style='margin-bottom:4px'>What the data does and doesn't say</h3>
-<p><b>{headline}.</b> {sentence} {after}</p>
-<p><b>The pull back to the long run is weak.</b> {f"ect_1 = {COEF['NUS']['ect_1']:.3f}, so a leftover gap halves only every {half_life:.0f} weeks." if CONVERGED['NUS'] else 'The US-average fit has no convergence.'}
+<p><b>{headline}.</b> {sentence} {robust} {after}</p>
+<p>{f"<b>The pull back to the long run is {PULL_WORD}.</b> ect_1 = {ect:.3f}" + (f", so a leftover gap halves {'only ' if PULL_WEAK else ''}every {half_life:.0f} weeks." if half_life else ".") if CONVERGED['NUS'] else '<b>The US-average fit has no convergence.</b>'}
 In the long run, a 10-cent wholesale move ends as <b>{lr_cents:.1f} cents</b> at the pump (phi x 10).</p>
 <p><b>Limits.</b></p>
 <ul>
