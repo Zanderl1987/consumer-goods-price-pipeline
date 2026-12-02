@@ -112,7 +112,7 @@ def land(sdf: SparkDF, name: str, comment: str, cluster_by: list[str] | None = N
         if cluster_by:
             w = w.clusterBy(*cluster_by)
         w.saveAsTable(N(name))
-        spark.sql(f"COMMENT ON TABLE {N(name)} IS '{comment}'")
+        spark.sql(f"COMMENT ON TABLE {N(name)} IS '{comment.replace(chr(39), chr(39) * 2)}'")
     elif ON_DATABRICKS:
         sdf.createOrReplaceTempView(name)
     else:
@@ -266,7 +266,8 @@ table(sql("""
 
 def dedupe(sdf: SparkDF, keys: list[str], label: str) -> SparkDF:
     """Keep the latest-fetched row per natural key (window, because local Spark has no QUALIFY)."""
-    w = Window.partitionBy(*keys).orderBy(F.col("fetched_at").desc())
+    rest = [c for c in sdf.columns if c not in keys and c != "fetched_at"]
+    w = Window.partitionBy(*keys).orderBy(F.col("fetched_at").desc(), *[F.col(c).desc() for c in rest])
     out = sdf.withColumn("_rn", F.row_number().over(w)).where("_rn = 1").drop("_rn", "fetched_at")
     n_in, n_out = sdf.count(), out.count()
     print(f"{label}: {n_in:,} rows in, {n_out:,} out, {n_in - n_out:,} duplicates removed")
@@ -277,16 +278,22 @@ spot = dedupe(sql("""
     SELECT to_date(date) AS obs_date, series, CAST(price_usd_gallon AS DOUBLE) AS price, fetched_at
     FROM {bronze_gas_spot} WHERE price_usd_gallon IS NOT NULL
 """), ["series", "obs_date"], "silver_gas_spot")
-land(spot, "silver_gas_spot", "Daily wholesale gasoline spot price in USD per gallon, one row per series and day")
+spot = land(spot, "silver_gas_spot", "Daily wholesale gasoline spot price in USD per gallon, one row per series and day")
 
 retail = dedupe(sql("""
     SELECT to_date(date) AS obs_date, duoarea, CAST(price_usd_gallon AS DOUBLE) AS price, fetched_at
     FROM {bronze_gas_retail} WHERE product = 'EPMR' AND price_usd_gallon IS NOT NULL
 """), ["duoarea", "obs_date"], "silver_gas_retail")
-land(retail, "silver_gas_retail", "Weekly regular-grade retail gasoline price in USD per gallon, one row per area and Monday")
+retail = land(retail, "silver_gas_retail", "Weekly regular-grade retail gasoline price in USD per gallon, one row per area and Monday")
 
 pair_map = spark.createDataFrame(
     [(p, usda, bls) for p, (usda, bls) in PAIRS.items()], "pair string, usda_prefix string, bls_series string")
+matched = (sql("SELECT DISTINCT description FROM {bronze_prices_received}")
+           .join(pair_map, F.col("description").startswith(F.col("usda_prefix")))
+           .groupBy("pair").agg(F.countDistinct("description").alias("n_desc")).toPandas())
+bad_match = matched[matched["n_desc"] != 1]
+assert len(matched) == len(PAIRS) and bad_match.empty, (
+    "each pair must match exactly one USDA description: " + matched.to_string())
 farm = dedupe(
     sql("SELECT * FROM {bronze_prices_received}")
     .join(pair_map, F.col("description").startswith(F.col("usda_prefix")))
@@ -382,9 +389,15 @@ print("R50 starts " + summary.set_index("duoarea").loc["R50", "first_week"])
 
 # COMMAND ----------
 
+usda_counts = sql("SELECT pair, COUNT(*) AS usda_points FROM {silver_farm} GROUP BY pair").toPandas()
+few = usda_counts[usda_counts["usda_points"] < 48]
+print("pairs with fewer than 48 USDA monthly points (dropped from the farm-to-shelf table): "
+      + (", ".join(f"{r.pair} ({r.usda_points})" for r in few.itertuples()) or "none"))
+
 gold_farm = land(sql("""
     SELECT f.obs_month, f.pair, f.farm_price, r.retail_price
     FROM {silver_farm} f JOIN {silver_retail_food} r USING (pair, obs_month)
+    WHERE f.pair IN (SELECT pair FROM {silver_farm} GROUP BY pair HAVING COUNT(*) >= 48)
 """), "gold_farm_shelf", "Monthly farm price received and shelf price for the same item, both in USD", ["pair"])
 
 fs = sql("""
@@ -394,7 +407,5 @@ fs = sql("""
 """).toPandas()
 table(fs)
 assert (fs["months"] == fs["distinct_months"]).all(), "gold_farm_shelf has duplicate months"
-usda_counts = sql("SELECT pair, COUNT(*) AS usda_points FROM {silver_farm} GROUP BY pair").toPandas()
-few = usda_counts[usda_counts["usda_points"] < 48]
-print("pairs with fewer than 48 USDA monthly points (dropped from the farm-to-shelf study): "
-      + (", ".join(f"{r.pair} ({r.usda_points})" for r in few.itertuples()) or "none"))
+assert "tomatoes" not in set(fs["pair"]), "tomatoes (47 USDA points) must not reach gold_farm_shelf"
+assert set(fs["pair"]) == set(PAIRS) - set(few["pair"]), "gold_farm_shelf pairs differ from the >= 48-point rule"
