@@ -28,6 +28,7 @@
 # MAGIC 4. Gasoline: the history and the lag length (chosen once, on pre-2010 US data)
 # MAGIC 5. The model per area: Spark SQL features, Spark ML fit, numpy cross-check
 # MAGIC 6. Rockets and feathers: the pre-registered verdict, pass-through curves, MLflow
+# MAGIC 7. Farm to shelf: farm and shelf prices indexed, the best lag, egg farm share
 # MAGIC
 # MAGIC Run on **Serverless** compute (not a SQL warehouse). Widgets set the catalog, the schema, whether
 # MAGIC tables are written to Unity Catalog or kept as session views, and the dataset revision to read.
@@ -952,3 +953,112 @@ if mlflow is not None:
         back = mlflow.pyfunc.load_model(info.model_uri).predict(pd.DataFrame({"shock": [SHOCK], "horizon": [HORIZON]}))
         assert np.allclose(back["share"].to_numpy(), nus_rise), "the logged model does not reproduce the US rise curve"
     print(f"MLflow parent run {parent.info.run_id}: {len(AREAS)} child runs; logged model reproduces the US curve")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 7. Farm to shelf
+# MAGIC The same question for groceries: when the price paid to farmers moves, does the shelf price follow, and
+# MAGIC how many months later? Only pairs with at least 48 monthly USDA points are in `gold_farm_shelf`
+# MAGIC (section 3 applied that rule). With about 65 months per pair this describes what happened; it does not
+# MAGIC test cause.
+# MAGIC - **Indexed paths.** Farm and shelf price per pair, each set to 100 in January 2021 (the first month on or
+# MAGIC   after it if that one is missing), so items with different units share one scale.
+# MAGIC - **Best lag.** The month-to-month change in the log farm price, shifted back k months (0 to 6), against the
+# MAGIC   change in the log shelf price. The k with the highest correlation r is reported, with the months used (n).
+# MAGIC - **Farm share, eggs only.** USDA and BLS both price eggs in dollars per dozen, so farm price divided by
+# MAGIC   shelf price is meaningful. The other pairs use different units (cwt, bushel or box against pounds), so no
+# MAGIC   share is computed for them.
+
+# COMMAND ----------
+
+print("dropped by the >= 48-point rule (see section 3): "
+      + (", ".join(f"{r.pair} ({r.usda_points})" for r in few.itertuples()) or "none"))
+fsp = sql("SELECT obs_month, pair, farm_price, retail_price FROM {gold_farm_shelf} ORDER BY pair, obs_month").toPandas()
+fsp["obs_month"] = pd.to_datetime(fsp["obs_month"])
+FS_PAIRS = [p for p in PAIRS if p in set(fsp["pair"])]
+
+BASE_MONTH = pd.Timestamp("2021-01-01")
+idx_parts = []
+for p in FS_PAIRS:
+    g = fsp[fsp["pair"] == p].sort_values("obs_month")
+    b = g[g["obs_month"] >= BASE_MONTH].iloc[0]
+    idx_parts.append(g.assign(farm_idx=g["farm_price"] / b["farm_price"] * 100,
+                              retail_idx=g["retail_price"] / b["retail_price"] * 100))
+fsi = pd.concat(idx_parts, ignore_index=True)
+
+n_cols = 2
+n_rows = math.ceil(len(FS_PAIRS) / n_cols)
+fig = make_subplots(rows=n_rows, cols=n_cols, shared_xaxes=True, vertical_spacing=0.05, horizontal_spacing=0.08,
+                    subplot_titles=FS_PAIRS)
+for i, p in enumerate(FS_PAIRS):
+    r, c = i // n_cols + 1, i % n_cols + 1
+    g = fsi[fsi["pair"] == p]
+    fig.add_scatter(x=g["obs_month"], y=g["farm_idx"], name="farm price", line=dict(color=PALETTE[2], width=1.6),
+                    showlegend=i == 0, hovertemplate="%{x|%b %Y}: %{y:.0f}<extra>farm</extra>", row=r, col=c)
+    fig.add_scatter(x=g["obs_month"], y=g["retail_idx"], name="shelf price", line=dict(color=PALETTE[1], width=1.6),
+                    showlegend=i == 0, hovertemplate="%{x|%b %Y}: %{y:.0f}<extra>shelf</extra>", row=r, col=c)
+    fig.add_hline(y=100, line=dict(color=AXIS, dash="dot", width=1), row=r, col=c)
+fig.update_annotations(font_size=12)
+fig.update_layout(title="Farm price and shelf price, indexed (January 2021 = 100)")
+show(fig, height=190 * n_rows + 100,
+     subtitle=f"Monthly, about 65 months per pair ({fsp['obs_month'].min():%b %Y} to {fsp['obs_month'].max():%b %Y}): "
+              "descriptive, not causal. Each line is divided by its own January 2021 value.")
+
+# COMMAND ----------
+
+lag_rows = []
+for p in FS_PAIRS:
+    g = fsp[fsp["pair"] == p].set_index("obs_month").sort_index()
+    best = passthrough.best_lag_corr(g["farm_price"], g["retail_price"], max_lag=6)
+    if best is None:
+        lag_rows.append({"pair": p, "k (months)": None, "r": None, "n": 0})
+    else:
+        lag_rows.append({"pair": p, "k (months)": best[0], "r": round(best[1], 3), "n": best[2]})
+lag_tab = pd.DataFrame(lag_rows)
+table(lag_tab)
+for row in lag_rows:
+    print(f"best lag {row['pair']}: " + ("no usable months" if row["k (months)"] is None
+                                         else f"k = {int(row['k (months)'])} months, r = {row['r']:.3f}, n = {row['n']}"))
+
+ok = lag_tab.dropna(subset=["k (months)"])
+if len(ok):
+    top = ok.sort_values("r", ascending=False).iloc[0]
+    html(f"<p style='font-family:system-ui,sans-serif;font-size:14px;color:{INK2};max-width:900px'>"
+         f"k is how many months earlier the farm price change is matched to a shelf price change; r is their correlation "
+         f"(1 = move together, 0 = unrelated). The strongest link is {top['pair']} (r = {top['r']:.2f} at k = "
+         f"{int(top['k (months)'])}); {int((ok['r'] < 0.3).sum())} of {len(ok)} pairs have r below 0.3. "
+         f"Each r rests on about {int(ok['n'].median())} monthly changes, so small differences between pairs are not meaningful.</p>")
+
+# COMMAND ----------
+
+eg = fsp[fsp["pair"] == "eggs"].sort_values("obs_month").reset_index(drop=True)
+eg["share"] = eg["farm_price"] / eg["retail_price"]
+WINDOWS = [("2022-01-01", "2023-12-01"), ("2024-07-01", "2025-12-01")]
+peaks = []
+for lo, hi in WINDOWS:
+    w = eg[(eg["obs_month"] >= lo) & (eg["obs_month"] <= hi)]
+    if len(w):
+        peaks.append(w.loc[w["retail_price"].idxmax()])
+
+fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.55, 0.45], vertical_spacing=0.07)
+fig.add_scatter(x=eg["obs_month"], y=eg["retail_price"], name="shelf price (BLS)", line=dict(color=PALETTE[1], width=1.8),
+                hovertemplate="%{x|%b %Y}: $%{y:.2f}<extra>shelf</extra>", row=1, col=1)
+fig.add_scatter(x=eg["obs_month"], y=eg["farm_price"], name="farm price (USDA)", line=dict(color=PALETTE[2], width=1.8),
+                hovertemplate="%{x|%b %Y}: $%{y:.2f}<extra>farm</extra>", row=1, col=1)
+fig.add_scatter(x=eg["obs_month"], y=eg["share"], name="farm share of shelf price", line=dict(color=PALETTE[0], width=2),
+                hovertemplate="%{x|%b %Y}: %{y:.0%}<extra>farm share</extra>", row=2, col=1)
+for i, pk in enumerate(peaks):
+    fig.add_annotation(x=pk["obs_month"], y=pk["retail_price"], row=1, col=1, showarrow=True, arrowhead=0, arrowcolor=INK2,
+                       ax=-80, ay=-10, align="right", font=dict(size=11, color=INK2),
+                       text=f"avian-flu egg shortage<br>shelf ${pk['retail_price']:.2f} in {pk['obs_month']:%b %Y}")
+fig.update_yaxes(title="USD per dozen", tickprefix="$", row=1, col=1)
+fig.update_yaxes(title="farm share", tickformat=".0%", row=2, col=1)
+fig.update_layout(title="Eggs: what the farmer gets as a share of the shelf price")
+show(fig, height=620, subtitle="Monthly, about 65 months: descriptive, not causal. Both series are dollars per dozen, so the "
+                               "share is meaningful for eggs only. Labels mark the highest shelf price in 2022-2023 and in mid 2024 to 2025. The share passes 100% in spike months, when the farm price peaks ahead of the shelf price.")
+print("egg peaks (highest shelf price in each window): "
+      + "; ".join(f"{pk['obs_month']:%Y-%m} shelf ${pk['retail_price']:.2f}, farm ${pk['farm_price']:.2f}, "
+                  f"share {pk['share']:.0%}" for pk in peaks))
+print(f"egg farm share: median {eg['share'].median():.0%}, range {eg['share'].min():.0%} to {eg['share'].max():.0%}, "
+      f"{len(eg)} months")
