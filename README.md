@@ -58,6 +58,11 @@ feeds tell you what individual items cost. Two registered tables (`kroger_produc
 - **Schema/null/range validation** (`validate.py`) wired into every run.
 - **Fallback sample data**: Pipelines such as Eurostat HICP, OpenFoodFacts, FRED CPI, and APINinjas Inflation are designed to fall back to using static sample data if the network is unavailable, an API limit is hit, or an API key is missing. This ensures the pipeline executes successfully and produces valid parquet files for downstream processes.
 
+## Notebooks
+
+- `notebooks/consumer_goods_eda.ipynb`: exploratory analysis of the local price store.
+- `notebooks/databricks/consumer_goods_lakehouse.py`: Databricks notebook that rebuilds the tables as Delta (bronze, silver, gold) and tests whether gas prices rise like rockets and fall like feathers.
+
 ## Setup
 
 Requires Python 3.10+.

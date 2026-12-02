@@ -29,6 +29,8 @@
 # MAGIC 5. The model per area: Spark SQL features, Spark ML fit, numpy cross-check
 # MAGIC 6. Rockets and feathers: the pre-registered verdict, pass-through curves, MLflow
 # MAGIC 7. Farm to shelf: farm and shelf prices indexed, the best lag, egg farm share
+# MAGIC 8. Unity Catalog: a SQL function and a dashboard view
+# MAGIC 9. What the data does and doesn't say
 # MAGIC
 # MAGIC Run on **Serverless** compute (not a SQL warehouse). Widgets set the catalog, the schema, whether
 # MAGIC tables are written to Unity Catalog or kept as session views, and the dataset revision to read.
@@ -1055,10 +1057,91 @@ for i, pk in enumerate(peaks):
 fig.update_yaxes(title="USD per dozen", tickprefix="$", row=1, col=1)
 fig.update_yaxes(title="farm share", tickformat=".0%", row=2, col=1)
 fig.update_layout(title="Eggs: what the farmer gets as a share of the shelf price")
-show(fig, height=620, subtitle="Monthly, about 65 months: descriptive, not causal. Both series are dollars per dozen, so the "
-                               "share is meaningful for eggs only. Labels mark the highest shelf price in 2022-2023 and in mid 2024 to 2025. The share passes 100% in spike months, when the farm price peaks ahead of the shelf price.")
+show(fig, height=620, subtitle="Monthly, about 65 months: descriptive, not causal. Both series are dollars per dozen, "
+                               "but USDA is all table eggs, price received by producers, and BLS is grade A large, retail.<br>"
+                               "They are different products, so the share is a rough guide, not a true margin, which is also "
+                               "why it can exceed 100%.<br>"
+                               "Labels mark the highest shelf price in 2022-2023 and in mid 2024 to 2025.")
 print("egg peaks (highest shelf price in each window): "
       + "; ".join(f"{pk['obs_month']:%Y-%m} shelf ${pk['retail_price']:.2f}, farm ${pk['farm_price']:.2f}, "
                   f"share {pk['share']:.0%}" for pk in peaks))
 print(f"egg farm share: median {eg['share'].median():.0%}, range {eg['share'].min():.0%} to {eg['share'].max():.0%}, "
       f"{len(eg)} months")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 8. Unity Catalog: a SQL function and a dashboard view
+# MAGIC `passthrough_weeks(region, direction, share)` answers "how many weeks until a wholesale move is this share
+# MAGIC passed through at the pump?" from `gold_gas_curves`. `v_gas_dashboard` gives a dashboard the area name, date,
+# MAGIC pump price, wholesale price and spread in one place. Both need Unity Catalog, so they are created only when
+# MAGIC Delta writes are on. Otherwise the cell prints "skipped" and runs the same question as plain Spark SQL on the
+# MAGIC session view, so the logic is still shown.
+
+# COMMAND ----------
+
+DEMO = ("NUS", "fall", 0.9)
+if WRITE_DELTA:
+    spark.sql(f"""
+        CREATE OR REPLACE FUNCTION {CATALOG}.{SCHEMA}.passthrough_weeks(p_region STRING, p_direction STRING, p_share DOUBLE)
+        RETURNS INT
+        COMMENT 'Weeks until a wholesale gasoline move is this share passed through at the pump'
+        RETURN SELECT MIN(week) FROM {CATALOG}.{SCHEMA}.gold_gas_curves c
+               WHERE c.duoarea = p_region AND c.direction = p_direction AND c.share >= p_share
+    """)
+    spark.sql(f"""
+        CREATE OR REPLACE VIEW {CATALOG}.{SCHEMA}.v_gas_dashboard
+        COMMENT 'Weekly pump price, wholesale price and spread by area, for dashboards' AS
+        SELECT area_name, obs_date, retail, wholesale, spread FROM {CATALOG}.{SCHEMA}.gold_gas_weekly
+    """)
+    fn_weeks = spark.sql(f"SELECT {CATALOG}.{SCHEMA}.passthrough_weeks('{DEMO[0]}', '{DEMO[1]}', {DEMO[2]}) AS weeks").first()["weeks"]
+    print(f"{CATALOG}.{SCHEMA}.passthrough_weeks{DEMO} = {fn_weeks}")
+    table(spark.sql(f"SELECT * FROM {CATALOG}.{SCHEMA}.v_gas_dashboard ORDER BY obs_date DESC LIMIT 5"))
+else:
+    print("skipped: needs Unity Catalog (CREATE FUNCTION and a persistent view)")
+    spark.sql("""CREATE OR REPLACE TEMP VIEW v_gas_dashboard AS
+                 SELECT area_name, obs_date, retail, wholesale, spread FROM gold_gas_weekly""")
+    fn_weeks = sql(f"""
+        SELECT MIN(week) AS weeks FROM {{gold_gas_curves}} c
+        WHERE c.duoarea = '{DEMO[0]}' AND c.direction = '{DEMO[1]}' AND c.share >= {DEMO[2]}""").first()["weeks"]
+    print(f"same question on the session view: passthrough_weeks{DEMO} = {fn_weeks}")
+    table(spark.sql("SELECT * FROM v_gas_dashboard ORDER BY obs_date DESC LIMIT 5"))
+expected = passthrough.weeks_to(CURVES[DEMO[0]][1 if DEMO[1] == "fall" else 0], DEMO[2]) if CONVERGED[DEMO[0]] else None
+assert fn_weeks == expected, f"SQL answer {fn_weeks} differs from the python curve answer {expected}"
+
+# COMMAND ----------
+
+summary_lines = [
+    f"Test: {headline}. {sentence}",
+    f"Long run: a 10-cent wholesale move ends as {lr_cents:.1f} cents at the pump (US average).",
+]
+if CONVERGED["NUS"]:
+    summary_lines.append(f"Error correction: weak (ect_1 = {COEF['NUS']['ect_1']:.3f}, half-life {half_life:.0f} weeks).")
+for line in summary_lines:
+    print(line)
+
+lo_pre, hi_pre = HALF_CI["before 2010"][:2]
+lo_post, hi_post = HALF_CI["2010 on"][:2]
+CLOSING = f"""
+<div style='font-family:system-ui,sans-serif;font-size:14px;color:{INK};max-width:900px;line-height:1.5'>
+<h3 style='margin-bottom:4px'>What the data does and doesn't say</h3>
+<p><b>The pre-registered test {'passed, narrowly' if VERDICT.passed else 'failed'}.</b> Rises were ahead of falls at week
+{GAP_WEEK} in {VERDICT.n_faster} of {VERDICT.n_areas} areas (the rule needs 7), and the US-average gap kept its sign
+across the halves: {pp(HALF_GAP[0])} before 2010 (90% interval {pp(lo_pre)} to {pp(hi_pre)}) and {pp(HALF_GAP[1])} from 2010 on
+(90% interval {pp(lo_post)} to {pp(hi_post)}). {'Before 2010 the gap is about zero, so the asymmetry shows from 2010 on.' if pre_zero and not post_zero else ''}
+{f'Rises lead falls only through week {cross - 1}; after that falls are further along.' if cross is not None else ''}</p>
+<p><b>The pull back to the long run is weak.</b> {f"ect_1 = {COEF['NUS']['ect_1']:.3f}, so a leftover gap halves only every {half_life:.0f} weeks." if CONVERGED['NUS'] else 'The US-average fit has no convergence.'}
+In the long run, a 10-cent wholesale move ends as <b>{lr_cents:.1f} cents</b> at the pump (phi x 10).</p>
+<p><b>Limits.</b></p>
+<ul>
+<li>Gasoline: one model per area on weekly data, a simulation from fitted coefficients. It describes the pattern; it does not prove that stations choose to pass rises faster.</li>
+<li>BLS CPI/PPI in this dataset only start in 2024, too short for a pass-through study, so they are not used.</li>
+<li>The World Bank pink sheet holds only 24 months, too short to estimate lags.</li>
+<li>Farm to shelf: about 65 monthly points per pair, short and descriptive. The USDA and BLS series are different products
+(for example all table eggs against grade A large), so shares are a rough guide, and only eggs share a unit.</li>
+</ul>
+<p><b>Extension.</b> The USDA ERS price-spread tables split the shelf price into farm, wholesale and retail parts.
+They would turn the farm share from a rough guide into a proper margin, and are the natural next source.</p>
+</div>
+"""
+html(CLOSING)
