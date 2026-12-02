@@ -962,7 +962,7 @@ if mlflow is not None:
 # MAGIC ## 7. Farm to shelf
 # MAGIC The same question for groceries: when the price paid to farmers moves, does the shelf price follow, and
 # MAGIC how many months later? Only pairs with at least 48 monthly USDA points are in `gold_farm_shelf`
-# MAGIC (section 3 applied that rule). With about 65 months per pair this describes what happened; it does not
+# MAGIC (section 3 applied that rule). With about five years per pair this describes what happened; it does not
 # MAGIC test cause.
 # MAGIC - **Indexed paths.** Farm and shelf price per pair, each set to 100 in January 2021 (the first month on or
 # MAGIC   after it if that one is missing), so items with different units share one scale.
@@ -979,6 +979,7 @@ print("dropped by the >= 48-point rule (see section 3): "
 fsp = sql("SELECT obs_month, pair, farm_price, retail_price FROM {gold_farm_shelf} ORDER BY pair, obs_month").toPandas()
 fsp["obs_month"] = pd.to_datetime(fsp["obs_month"])
 FS_PAIRS = [p for p in PAIRS if p in set(fsp["pair"])]
+N_MONTHS = int(fsp.groupby("pair").size().median())  # months per pair in gold_farm_shelf
 
 BASE_MONTH = pd.Timestamp("2021-01-01")
 idx_parts = []
@@ -1004,7 +1005,7 @@ for i, p in enumerate(FS_PAIRS):
 fig.update_annotations(font_size=12)
 fig.update_layout(title="Farm price and shelf price, indexed (January 2021 = 100)")
 show(fig, height=190 * n_rows + 100,
-     subtitle=f"Monthly, about 65 months per pair ({fsp['obs_month'].min():%b %Y} to {fsp['obs_month'].max():%b %Y}): "
+     subtitle=f"Monthly, about {N_MONTHS} months per pair ({fsp['obs_month'].min():%b %Y} to {fsp['obs_month'].max():%b %Y}): "
               "descriptive, not causal. Each line is divided by its own January 2021 value.")
 
 # COMMAND ----------
@@ -1057,7 +1058,7 @@ for i, pk in enumerate(peaks):
 fig.update_yaxes(title="USD per dozen", tickprefix="$", row=1, col=1)
 fig.update_yaxes(title="farm share", tickformat=".0%", row=2, col=1)
 fig.update_layout(title="Eggs: what the farmer gets as a share of the shelf price")
-show(fig, height=620, subtitle="Monthly, about 65 months: descriptive, not causal. Both series are dollars per dozen, "
+show(fig, height=620, subtitle=f"Monthly, about {N_MONTHS} months: descriptive, not causal. Both series are dollars per dozen, "
                                "but USDA is all table eggs, price received by producers, and BLS is grade A large, retail.<br>"
                                "They are different products, so the share is a rough guide, not a true margin, which is also "
                                "why it can exceed 100%.<br>"
@@ -1120,24 +1121,18 @@ if CONVERGED["NUS"]:
 for line in summary_lines:
     print(line)
 
-lo_pre, hi_pre = HALF_CI["before 2010"][:2]
-lo_post, hi_post = HALF_CI["2010 on"][:2]
 CLOSING = f"""
 <div style='font-family:system-ui,sans-serif;font-size:14px;color:{INK};max-width:900px;line-height:1.5'>
 <h3 style='margin-bottom:4px'>What the data does and doesn't say</h3>
-<p><b>The pre-registered test {'passed, narrowly' if VERDICT.passed else 'failed'}.</b> Rises were ahead of falls at week
-{GAP_WEEK} in {VERDICT.n_faster} of {VERDICT.n_areas} areas (the rule needs 7), and the US-average gap kept its sign
-across the halves: {pp(HALF_GAP[0])} before 2010 (90% interval {pp(lo_pre)} to {pp(hi_pre)}) and {pp(HALF_GAP[1])} from 2010 on
-(90% interval {pp(lo_post)} to {pp(hi_post)}). {'Before 2010 the gap is about zero, so the asymmetry shows from 2010 on.' if pre_zero and not post_zero else ''}
-{f'Rises lead falls only through week {cross - 1}; after that falls are further along.' if cross is not None else ''}</p>
+<p><b>{headline}.</b> {sentence} {after}</p>
 <p><b>The pull back to the long run is weak.</b> {f"ect_1 = {COEF['NUS']['ect_1']:.3f}, so a leftover gap halves only every {half_life:.0f} weeks." if CONVERGED['NUS'] else 'The US-average fit has no convergence.'}
 In the long run, a 10-cent wholesale move ends as <b>{lr_cents:.1f} cents</b> at the pump (phi x 10).</p>
 <p><b>Limits.</b></p>
 <ul>
 <li>Gasoline: one model per area on weekly data, a simulation from fitted coefficients. It describes the pattern; it does not prove that stations choose to pass rises faster.</li>
-<li>BLS CPI/PPI in this dataset only start in 2024, too short for a pass-through study, so they are not used.</li>
-<li>The World Bank pink sheet holds only 24 months, too short to estimate lags.</li>
-<li>Farm to shelf: about 65 monthly points per pair, short and descriptive. The USDA and BLS series are different products
+<li>BLS CPI/PPI in the dataset only start in 2024 (Hugging Face snapshot checked 2026-12-02), too short for a pass-through study, so they are not used.</li>
+<li>The World Bank pink sheet holds only 24 months (Hugging Face snapshot checked 2026-12-02), too short to estimate lags.</li>
+<li>Farm to shelf: about {N_MONTHS} monthly points per pair, short and descriptive. The USDA and BLS series are different products
 (for example all table eggs against grade A large), so shares are a rough guide, and only eggs share a unit.</li>
 </ul>
 <p><b>Extension.</b> The USDA ERS price-spread tables split the shelf price into farm, wholesale and retail parts.
