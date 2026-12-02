@@ -8,7 +8,7 @@ phi * wholesale, and a constant.
 
 Usage:
     wholesale = weekly_wholesale(spot, retail["date"])
-    df = pd.DataFrame({"retail": retail["price"], "wholesale": wholesale}).dropna()
+    df = pd.DataFrame({"retail": retail["price"], "wholesale": wholesale})
     L = select_lag(df)
     X, y, long_run = ecm_frame(df, L)
     fit = ols(X, y)
@@ -101,11 +101,11 @@ def bic(fit: OlsFit) -> float:
 
 def select_lag(df: pd.DataFrame, max_lag: int = 8) -> int:
     """Lowest-BIC lag in 1..max_lag, all fits on the same rows (first max_lag + 1 dropped)."""
+    common = ecm_frame(df, max_lag)[0].index
     best, best_bic = 1, np.inf
     for L in range(1, max_lag + 1):
         X, y, _ = ecm_frame(df, L)
-        keep = X.index[max_lag:]
-        X, y = X.loc[keep], y.loc[keep]
+        X, y = X.loc[common], y.loc[common]
         b = bic(ols(X, y))
         if b < best_bic:
             best, best_bic = L, b

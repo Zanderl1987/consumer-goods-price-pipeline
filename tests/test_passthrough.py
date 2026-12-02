@@ -161,6 +161,23 @@ def test_best_lag_corr_skips_gap_months():
     rng = np.random.default_rng(6)
     farm = _monthly(100 * np.exp(np.cumsum(rng.normal(0, 0.05, 60))))
     retail = _monthly(100 * np.exp(np.cumsum(rng.normal(0, 0.05, 60))))
-    _, _, n_full = best_lag_corr(farm, retail)
-    _, _, n_gap = best_lag_corr(farm, retail.drop(retail.index[30]))
-    assert n_gap < n_full
+    _, _, n_full = best_lag_corr(farm, retail, max_lag=0)
+    _, _, n_gap = best_lag_corr(farm, retail.drop(retail.index[30]), max_lag=0)
+    assert n_full - n_gap == 2
+
+
+def test_select_lag_fits_every_lag_on_the_same_rows(monkeypatch):
+    import passthrough
+
+    ns = []
+    real = passthrough.ols
+
+    def spy(X, y):
+        fit = real(X, y)
+        ns.append(fit.n)
+        return fit
+
+    monkeypatch.setattr(passthrough, "ols", spy)
+    df = _synthetic(_symmetric_coef(2), 2, n=300)
+    select_lag(df, max_lag=5)
+    assert len(ns) == 5 and len(set(ns)) == 1
