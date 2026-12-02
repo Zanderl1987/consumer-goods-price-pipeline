@@ -25,6 +25,9 @@
 # MAGIC 1. Bronze: land the Hugging Face tables with lineage columns
 # MAGIC 2. Silver: types, de-duplication, CHECK constraints
 # MAGIC 3. Gold: weekly gas retail vs wholesale, monthly farm vs shelf
+# MAGIC 4. Gasoline: the history and the lag length (chosen once, on pre-2010 US data)
+# MAGIC 5. The model per area: Spark SQL features, Spark ML fit, numpy cross-check
+# MAGIC 6. Rockets and feathers: the pre-registered verdict, pass-through curves, MLflow
 # MAGIC
 # MAGIC Run on **Serverless** compute (not a SQL warehouse). Widgets set the catalog, the schema, whether
 # MAGIC tables are written to Unity Catalog or kept as session views, and the dataset revision to read.
@@ -143,7 +146,7 @@ def show(fig, height=480, subtitle=None):
     if subtitle:
         t = fig.layout.title.text or ""
         fig.update_layout(title=dict(text=f"{t}<br><span style='font-size:12px;color:{INK2}'>{subtitle}</span>"),
-                          margin=dict(t=105))
+                          margin=dict(t=105 + 30 * subtitle.count("<br>")))
     fig.update_layout(height=height, legend_title_text="")
     fig.update_xaxes(automargin=True)
     fig.update_yaxes(automargin=True)
@@ -409,3 +412,494 @@ table(fs)
 assert (fs["months"] == fs["distinct_months"]).all(), "gold_farm_shelf has duplicate months"
 assert "tomatoes" not in set(fs["pair"]), "tomatoes (47 USDA points) must not reach gold_farm_shelf"
 assert set(fs["pair"]) == set(PAIRS) - set(few["pair"]), "gold_farm_shelf pairs differ from the >= 48-point rule"
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 4. Gasoline: the history and the lag length
+# MAGIC The pump price tracks the wholesale price; the gap between them (the spread) covers taxes, distribution
+# MAGIC and the station's margin. The question for the next three sections: when wholesale moves by 10 cents, how many
+# MAGIC weeks until the pump has followed, and is it quicker on the way up ("rockets") than on the way down
+# MAGIC ("feathers")?
+# MAGIC
+# MAGIC **The model** (Borenstein, Cameron and Gilbert, 1997). Each week's change in the pump price is explained by:
+# MAGIC - this week's and the last L weeks' wholesale changes, with rises and falls as separate terms;
+# MAGIC - the last L weeks' pump price changes, again rises and falls separately;
+# MAGIC - how far last week's pump price sat above or below its usual level for that wholesale price
+# MAGIC   (retail = alpha + phi x wholesale, fitted on the whole sample). A negative weight here pulls the pump
+# MAGIC   price back toward that level, which is what makes pass-through finish.
+# MAGIC
+# MAGIC **L, the number of past weeks, is chosen once and then frozen.** It is the L from 1 to 8 with the lowest
+# MAGIC BIC (a fit score that charges for each extra term) on US-average weeks before 2010 only, every L scored on
+# MAGIC the same weeks. The same L is then used for every area and every sample split, so the result cannot come
+# MAGIC from picking the lag that suits it.
+
+# COMMAND ----------
+
+us = sql("SELECT obs_date, retail, wholesale, spread FROM {gold_gas_weekly} WHERE duoarea = 'NUS' ORDER BY obs_date").toPandas()
+us["obs_date"] = pd.to_datetime(us["obs_date"])
+fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.7, 0.3], vertical_spacing=0.06)
+fig.add_scatter(x=us["obs_date"], y=us["retail"], name="pump (retail)", line=dict(color=PALETTE[0], width=1.4),
+                hovertemplate="%{x|%Y-%m-%d}: $%{y:.2f}<extra>pump</extra>", row=1, col=1)
+fig.add_scatter(x=us["obs_date"], y=us["wholesale"], name="wholesale (Gulf Coast spot)", line=dict(color=PALETTE[1], width=1.4),
+                hovertemplate="%{x|%Y-%m-%d}: $%{y:.2f}<extra>wholesale</extra>", row=1, col=1)
+fig.add_scatter(x=us["obs_date"], y=us["spread"], name="spread (pump minus wholesale)", line=dict(color=PALETTE[2], width=1.2),
+                hovertemplate="%{x|%Y-%m-%d}: $%{y:.2f}<extra>spread</extra>", row=2, col=1)
+for yr, text, shift in [(2008, "2008: crude oil peaks, then the financial crisis", -60),
+                        (2022, "2022: prices jump after Russia invades Ukraine", -170)]:
+    s = us[us["obs_date"].dt.year == yr]
+    pk = s.loc[s["retail"].idxmax()]
+    fig.add_annotation(x=pk["obs_date"], y=pk["retail"], text=f"{text}<br>pump ${pk['retail']:.2f} on {pk['obs_date']:%b %d}",
+                       showarrow=True, arrowhead=0, arrowcolor=INK2, ax=shift, ay=-35, align="left",
+                       font=dict(size=11, color=INK2), row=1, col=1)
+fig.update_yaxes(title="USD per gallon", tickprefix="$", row=1, col=1)
+fig.update_yaxes(title="spread", tickprefix="$", row=2, col=1)
+fig.update_layout(title=f"US average: pump price against wholesale gasoline, {us['obs_date'].min():%Y}-{us['obs_date'].max():%Y}")
+show(fig, height=600, subtitle="Weekly. Wholesale = mean Gulf Coast spot price over the 7 days before the Monday pump survey. "
+                               "The spread pays for distribution, taxes and the station's margin.")
+
+# COMMAND ----------
+
+CAL = sql("""
+    SELECT c.duoarea, c.obs_date, g.retail, g.wholesale
+    FROM (SELECT duoarea, explode(sequence(first_week, last_week, INTERVAL 7 DAYS)) AS obs_date
+          FROM (SELECT duoarea, MIN(obs_date) AS first_week, MAX(obs_date) AS last_week
+                FROM {gold_gas_weekly} GROUP BY duoarea)) c
+    LEFT JOIN {gold_gas_weekly} g ON g.duoarea = c.duoarea AND g.obs_date = c.obs_date
+""")
+CAL.createOrReplaceTempView("gas_weeks")
+cal_pd = CAL.toPandas()
+cal_pd["obs_date"] = pd.to_datetime(cal_pd["obs_date"])
+n_gold = sql("SELECT COUNT(*) AS n FROM {gold_gas_weekly}").first()["n"]
+assert cal_pd["retail"].notna().sum() == n_gold, "the weekly calendar lost or duplicated gold rows"
+FRAMES = {a: cal_pd[cal_pd["duoarea"] == a].sort_values("obs_date").reset_index(drop=True) for a in AREAS}
+print(f"weekly calendar: {len(cal_pd):,} area-weeks, {n_gold:,} with both prices, "
+      f"{len(cal_pd) - n_gold:,} empty weeks (no change is computed across them)")
+
+nus_pre = FRAMES["NUS"][FRAMES["NUS"]["obs_date"] < "2010-01-01"]
+common = passthrough.ecm_frame(nus_pre, 8)[0].index
+bic_rows = []
+for lag in range(1, 9):
+    X, y, _ = passthrough.ecm_frame(nus_pre, lag)
+    f = passthrough.ols(X.loc[common], y.loc[common])
+    bic_rows.append({"L": lag, "weeks": f.n, "terms": f.k, "BIC": passthrough.bic(f)})
+bic_tab = pd.DataFrame(bic_rows)
+L = passthrough.select_lag(nus_pre, max_lag=8)
+assert L == int(bic_tab.loc[bic_tab["BIC"].idxmin(), "L"]), "select_lag disagrees with the BIC table"
+bic_tab["BIC vs best"] = bic_tab["BIC"] - bic_tab["BIC"].min()
+table(bic_tab.round({"BIC": 1, "BIC vs best": 1}))
+print(f"L = {L}: lowest BIC on US-average weeks before 2010-01-01 "
+      f"({nus_pre['obs_date'].min():%Y-%m-%d} to {nus_pre['obs_date'].max():%Y-%m-%d}, {len(common)} weeks scored). "
+      "Fixed from here on.")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 5. The model per area: Spark ML, checked against numpy
+# MAGIC - **Long run per area.** alpha and phi come from a levels fit (retail on wholesale) over that area's whole sample.
+# MAGIC - **Features in Spark SQL.** `gold_gas_features` is built with `LAG` windows partitioned by area and ordered
+# MAGIC   by week: rises and falls of wholesale (this week and L back), rises and falls of the pump price (1 to L back),
+# MAGIC   last week's distance from the long run (`ect_1`), and a constant.
+# MAGIC - **No change across a gap.** Both Spark and numpy read the same weekly calendar: every Monday from an area's
+# MAGIC   first to its last week, with the weeks gold dropped (no spot prices, or no survey) left empty. A change is
+# MAGIC   never computed across an empty week; rows that would need one are dropped. So `LAG` over rows and pandas'
+# MAGIC   shift-by-row see exactly the same weeks, and the cell checks that row by row.
+# MAGIC - **Fit.** Spark ML `LinearRegression` (normal equations). The `const` column is fitted as Spark's own intercept:
+# MAGIC   without an intercept, Spark sets the weight of any constant feature column to zero, so the two would differ.
+# MAGIC   If `pyspark.ml` is missing (some Serverless versions), the same least squares runs in numpy. numpy always
+# MAGIC   runs as the reference, and when Spark ran the coefficients must agree to a relative 1e-6.
+
+# COMMAND ----------
+
+REF, LONG_RUN, ROWS = {}, {}, {}
+for a in AREAS:
+    X, y, lr = passthrough.ecm_frame(FRAMES[a][["retail", "wholesale"]], L)
+    REF[a], LONG_RUN[a] = passthrough.ols(X, y), lr
+    ROWS[a] = X.assign(dr=y, duoarea=a, obs_date=FRAMES[a].loc[X.index, "obs_date"].to_numpy())
+FEATS = list(X.columns)
+
+spark.createDataFrame(pd.DataFrame([(a, lr.alpha, lr.phi) for a, lr in LONG_RUN.items()], columns=["duoarea", "alpha", "phi"]),
+                      "duoarea string, alpha double, phi double").createOrReplaceTempView("gas_long_run")
+
+
+def _pos(e):
+    return f"CASE WHEN {e} > 0 THEN {e} WHEN {e} <= 0 THEN 0D END"
+
+
+def _neg(e):
+    return f"CASE WHEN {e} < 0 THEN {e} WHEN {e} >= 0 THEN 0D END"
+
+
+def _lag(col, k):
+    return col if k == 0 else f"LAG({col}, {k}) OVER w"
+
+
+exprs = ([f"{_pos(_lag('dw', k))} AS dw_pos_{k}" for k in range(L + 1)]
+         + [f"{_neg(_lag('dw', k))} AS dw_neg_{k}" for k in range(L + 1)]
+         + [f"{_pos(_lag('dr', j))} AS dr_pos_{j}" for j in range(1, L + 1)]
+         + [f"{_neg(_lag('dr', j))} AS dr_neg_{j}" for j in range(1, L + 1)]
+         + ["LAG(ect, 1) OVER w AS ect_1", "1D AS const"])
+assert [c.split(" AS ")[-1] for c in exprs] == FEATS, "Spark feature columns differ from ecm_frame's"
+features_sql = f"""
+    WITH base AS (
+        SELECT c.duoarea, c.obs_date, c.retail, c.wholesale, c.retail - lr.alpha - lr.phi * c.wholesale AS ect
+        FROM gas_weeks c JOIN gas_long_run lr ON lr.duoarea = c.duoarea),
+    diffs AS (
+        SELECT *, wholesale - LAG(wholesale, 1) OVER w AS dw, retail - LAG(retail, 1) OVER w AS dr
+        FROM base WINDOW w AS (PARTITION BY duoarea ORDER BY obs_date)),
+    feats AS (
+        SELECT duoarea, obs_date, dr, {', '.join(exprs)}
+        FROM diffs WINDOW w AS (PARTITION BY duoarea ORDER BY obs_date))
+    SELECT * FROM feats WHERE dr IS NOT NULL AND {' AND '.join(f'{c} IS NOT NULL' for c in FEATS)}
+"""
+features = land(spark.sql(features_sql), "gold_gas_features",
+                f"Weekly ECM design matrix per gas area (L = {L}): wholesale and pump rises and falls, "
+                "lagged distance from the long run, constant", ["duoarea"])
+
+sp = features.toPandas()
+sp["obs_date"] = pd.to_datetime(sp["obs_date"])
+ref_rows = pd.concat(ROWS.values(), ignore_index=True)
+both = ref_rows.merge(sp, on=["duoarea", "obs_date"], how="outer", suffixes=("_np", "_sp"), indicator=True)
+assert (both["_merge"] == "both").all(), (
+    "Spark and numpy fit different weeks:\n" + both[both["_merge"] != "both"][["duoarea", "obs_date", "_merge"]].head(20).to_string())
+feat_diff = max(float((both[f"{c}_np"] - both[f"{c}_sp"]).abs().max()) for c in FEATS + ["dr"])
+assert feat_diff < 1e-9, f"Spark and pandas feature values differ by up to {feat_diff:g}"
+print(f"gold_gas_features: {len(sp):,} rows; Spark and pandas use the same {len(both):,} area-weeks "
+      f"(max feature difference {feat_diff:.1e})")
+
+# COMMAND ----------
+
+
+def fit_spark_ml():
+    from pyspark.ml.feature import VectorAssembler
+    from pyspark.ml.regression import LinearRegression
+    slopes = [c for c in FEATS if c != "const"]
+    va = VectorAssembler(inputCols=slopes, outputCol="features")
+    out = {}
+    for a in AREAS:
+        m = LinearRegression(featuresCol="features", labelCol="dr", solver="normal", fitIntercept=True,
+                             standardization=False, regParam=0.0).fit(va.transform(features.where(F.col("duoarea") == a)))
+        out[a] = {**dict(zip(slopes, map(float, m.coefficients.toArray()))), "const": float(m.intercept)}
+    return out
+
+
+t0 = time.time()
+try:
+    SPARK_COEF = fit_spark_ml()
+except Exception as e:  # noqa: BLE001  (serverless environments before v4 lack pyspark.ml under Spark Connect)
+    SPARK_COEF = None
+    print(f"Spark ML unavailable here ({type(e).__name__}: {str(e)[:160]}); falling back to numpy least squares")
+if SPARK_COEF is not None:
+    ENGINE = "Spark ML LinearRegression (normal equations)"
+    COEF = SPARK_COEF
+    rel = {a: max(abs(SPARK_COEF[a][c] - REF[a].coef[c]) / abs(REF[a].coef[c]) for c in FEATS) for a in AREAS}
+    MAX_REL_DIFF = max(rel.values())
+    print(f"max relative coefficient difference, Spark vs numpy: {MAX_REL_DIFF:.1e} (worst area {max(rel, key=rel.get)})")
+    assert MAX_REL_DIFF < 1e-6, f"Spark ML and numpy coefficients disagree: {rel}"
+else:
+    ENGINE = "numpy least squares (passthrough.ols, fallback)"
+    COEF = {a: REF[a].coef for a in AREAS}
+    MAX_REL_DIFF = None
+print(f"engine: {ENGINE} | {len(AREAS)} areas fitted in {time.time() - t0:.1f}s")
+
+
+def r_squared(a):
+    y = ROWS[a]["dr"].to_numpy()
+    return 1 - REF[a].rss / float(((y - y.mean()) ** 2).sum())
+
+
+fit_tab = pd.DataFrame([{
+    "area": AREAS[a][0], "duoarea": a, "weeks": REF[a].n, "first_week": ROWS[a]["obs_date"].min().strftime("%Y-%m-%d"),
+    "R2": r_squared(a), "phi (long run)": LONG_RUN[a].phi, "alpha": LONG_RUN[a].alpha,
+    "ect_1": COEF[a]["ect_1"], "ect_1 se": REF[a].se["ect_1"]} for a in AREAS])
+table(fit_tab.round(4))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 6. Rockets and feathers: the verdict
+# MAGIC **The rule, fixed before any fit was run.** Asymmetry counts as found only if both hold:
+# MAGIC 1. two weeks after a wholesale move (week 0 is the week it happens), a larger share of a 10-cent **rise**
+# MAGIC    has reached the pump than of a 10-cent **fall**, in at least **7 of the 9** areas; and
+# MAGIC 2. the US-average model, refitted separately on weeks before and after 2010-01-01 (same L, each half with
+# MAGIC    its own long run), shows that gap with the same sign in both halves.
+# MAGIC
+# MAGIC Pass-through is simulated from each area's fitted model: wholesale steps up (or down) 10 cents and stays
+# MAGIC there, and the curve is the share of the eventual pump move reached by each week. An area whose fit has
+# MAGIC no pull back to the long run (`ect_1` outside -2 to 0, or phi <= 0) shows "no convergence" instead of
+# MAGIC weeks, and counts as not faster. The verdict is printed first, whatever it is.
+
+# COMMAND ----------
+
+SHOCK, HORIZON, GAP_WEEK = 0.10, 26, 2
+
+
+def converges(coef, phi):
+    return -2 < coef["ect_1"] < 0 and phi > 0
+
+
+def week2_gap(coef, phi):
+    rise = passthrough.simulate_curve(coef, L, phi, +SHOCK, HORIZON)
+    fall = passthrough.simulate_curve(coef, L, phi, -SHOCK, HORIZON)
+    return rise, fall, float(rise[GAP_WEEK] - fall[GAP_WEEK]) if converges(coef, phi) else float("nan")
+
+
+CURVES, AREA_GAP, CONVERGED = {}, {}, {}
+for a in AREAS:
+    rise, fall, gap = week2_gap(COEF[a], LONG_RUN[a].phi)
+    CURVES[a], AREA_GAP[a], CONVERGED[a] = (rise, fall), gap, converges(COEF[a], LONG_RUN[a].phi)
+
+stab_rows = []
+for a in AREAS:
+    for half, part in [("before 2010", FRAMES[a][FRAMES[a]["obs_date"] < "2010-01-01"]),
+                       ("2010 on", FRAMES[a][FRAMES[a]["obs_date"] >= "2010-01-01"])]:
+        X, y, lr = passthrough.ecm_frame(part[["retail", "wholesale"]], L)
+        f = passthrough.ols(X, y)
+        stab_rows.append({"duoarea": a, "area": AREAS[a][0], "half": half, "weeks": f.n,
+                          "converges": converges(f.coef, lr.phi), "gap": week2_gap(f.coef, lr.phi)[2]})
+stab = pd.DataFrame(stab_rows)
+nus_halves = stab[stab["duoarea"] == "NUS"].set_index("half")["gap"]
+HALF_GAP = (float(nus_halves["before 2010"]), float(nus_halves["2010 on"]))
+VERDICT = passthrough.asymmetry_verdict(AREA_GAP, HALF_GAP, need=7)
+
+
+def pp(x):
+    return "n/a (no convergence)" if x != x else f"{x * 100:+.1f} pp"
+
+
+reasons = []
+if VERDICT.n_faster < 7:
+    reasons.append(f"rises were ahead of falls at week {GAP_WEEK} in only {VERDICT.n_faster} of {VERDICT.n_areas} areas "
+                   "(the rule needs 7)")
+if not VERDICT.halves_same_sign:
+    reasons.append(f"the US-average gap does not keep its sign across the halves (before 2010 {pp(HALF_GAP[0])}, "
+                   f"2010 on {pp(HALF_GAP[1])})")
+if VERDICT.passed:
+    headline = "Rockets and feathers: FOUND"
+    sentence = (f"Two weeks after a wholesale move, more of a rise than of a fall had reached the pump in {VERDICT.n_faster} of "
+                f"{VERDICT.n_areas} areas (the rule needs 7), and the US-average gap has the same sign before 2010 "
+                f"({pp(HALF_GAP[0])}) and from 2010 on ({pp(HALF_GAP[1])}).")
+else:
+    headline = "Rockets and feathers: the pre-registered test FAILED"
+    sentence = ("The asymmetry is not established by the rule fixed before fitting: " + "; and ".join(reasons) + ". "
+                "The rule is not changed after seeing this result.")
+
+
+def fall_ahead_from(rise, fall):
+    later = [w for w in range(GAP_WEEK + 1, HORIZON) if fall[w] > rise[w]]
+    return later[0] if later else None
+
+
+def fall_90_first(rise, fall):
+    r90, f90 = passthrough.weeks_to(rise, 0.9), passthrough.weeks_to(fall, 0.9)
+    return f90 is not None and (r90 is None or f90 < r90)
+
+
+conv = [a for a in AREAS if CONVERGED[a]]
+n_fall_first = sum(fall_90_first(*CURVES[a]) for a in conv)
+after = ""
+if CONVERGED["NUS"]:
+    nr, nf = CURVES["NUS"]
+    cross = fall_ahead_from(nr, nf)
+    after = ((f"After week {GAP_WEEK} the curves cross: in the US average a fall is further along than a rise from week {cross} on"
+              if cross is not None else f"In the US average a rise stays ahead of a fall through week {HORIZON - 1}")
+             + f" (week 8: {nf[8]:.0%} of a fall vs {nr[8]:.0%} of a rise), and in {n_fall_first} of {len(conv)} areas a fall "
+             f"reaches 90% sooner than a rise. The rule looks at week {GAP_WEEK} only; this does not change the verdict.")
+color = POS if VERDICT.passed else NEG
+html(f"<div style='font-family:system-ui,sans-serif;border-left:6px solid {color};padding:12px 18px;background:{SURFACE};"
+     f"border-radius:6px'><div style='font-size:22px;font-weight:700;color:{color}'>{headline}</div>"
+     f"<div style='font-size:15px;color:{INK};margin-top:6px'>{sentence}</div>"
+     f"<div style='font-size:14px;color:{INK2};margin-top:8px'>{after}</div></div>")
+print(f"VERDICT: passed={VERDICT.passed} | areas faster at week {GAP_WEEK}: {VERDICT.n_faster}/{VERDICT.n_areas} (need 7) | "
+      f"US halves same sign: {VERDICT.halves_same_sign} (before 2010 {pp(HALF_GAP[0])}, 2010 on {pp(HALF_GAP[1])}) | "
+      f"L={L} | engine: {ENGINE}")
+print(headline + ". " + sentence)
+if after:
+    print(after)
+
+# COMMAND ----------
+
+
+def fmt_weeks(w):
+    return "not reached" if w is None else f"{w} wk"
+
+
+nus_rise, nus_fall = CURVES["NUS"]
+wk = {(d, lv): passthrough.weeks_to(c, lv) for d, c in [("rise", nus_rise), ("fall", nus_fall)] for lv in (0.5, 0.9)}
+lr_cents = LONG_RUN["NUS"].phi * 10
+if CONVERGED["NUS"]:
+    tiles([("10-cent rise: 50% at the pump", fmt_weeks(wk["rise", 0.5]), "weeks after the move (0 = same week)"),
+           ("10-cent fall: 50% at the pump", fmt_weeks(wk["fall", 0.5]), "weeks after the move"),
+           ("10-cent rise: 90% at the pump", fmt_weeks(wk["rise", 0.9]), f"weeks after the move ({HORIZON} simulated)"),
+           ("10-cent fall: 90% at the pump", fmt_weeks(wk["fall", 0.9]), f"weeks after the move ({HORIZON} simulated)"),
+           ("long-run pass-through", f"{lr_cents:.1f} cents", "of a 10-cent wholesale move (phi x 10)")])
+    print(f"US average: weeks to 50% rise/fall {fmt_weeks(wk['rise', 0.5])}/{fmt_weeks(wk['fall', 0.5])}, "
+          f"90% rise/fall {fmt_weeks(wk['rise', 0.9])}/{fmt_weeks(wk['fall', 0.9])}, long run {lr_cents:.2f} cents per 10")
+else:
+    tiles([("US average", "no convergence", "ect_1 outside (-2, 0) or phi <= 0"),
+           ("long-run pass-through", f"{lr_cents:.1f} cents", "of a 10-cent wholesale move (phi x 10)")])
+    print(f"US average: no convergence; long run {lr_cents:.2f} cents per 10")
+
+weeks = np.arange(HORIZON)
+fig = go.Figure()
+fig.add_scatter(x=weeks, y=nus_rise, name="10-cent wholesale rise", line=dict(color=NEG, width=2.4),
+                hovertemplate="week %{x}: %{y:.0%}<extra>rise</extra>")
+fig.add_scatter(x=weeks, y=nus_fall, name="10-cent wholesale fall", line=dict(color=POS, width=2.4),
+                hovertemplate="week %{x}: %{y:.0%}<extra>fall</extra>")
+for lv in (0.5, 0.9):
+    fig.add_hline(y=lv, line=dict(color=MUTED, dash="dot", width=1), annotation_text=f"{lv:.0%}",
+                  annotation_position="right", annotation_font_color=MUTED)
+fig.add_vline(x=GAP_WEEK, line=dict(color=AXIS, dash="dash", width=1), annotation_text="week 2 (the test)",
+              annotation_position="top", annotation_font_color=INK2)
+fig.update_xaxes(title="weeks after the wholesale move (0 = the same week)", dtick=2)
+fig.update_yaxes(title="share of the long-run pump move", tickformat=".0%")
+fig.update_layout(title=f"US average: after {GAP_WEEK} weeks, {nus_rise[GAP_WEEK]:.0%} of a rise and "
+                        f"{nus_fall[GAP_WEEK]:.0%} of a fall has reached the pump")
+show(fig, height=500, subtitle=f"Simulated from the fitted model (L = {L}, {ENGINE}). In the long run a 10-cent wholesale "
+                               f"move ends as {lr_cents:.1f} cents at the pump; 100% on this chart means that much.")
+US_CURVE_FIG = fig
+
+# COMMAND ----------
+
+curve_rows = [(a, d, int(w), float(s)) for a in AREAS if CONVERGED[a]
+              for d, c in zip(("rise", "fall"), CURVES[a]) for w, s in enumerate(c)]
+land(spark.createDataFrame(curve_rows, "duoarea string, direction string, week int, share double"), "gold_gas_curves",
+     "Simulated share of a 10-cent wholesale gasoline move reached at the pump, by area, direction (rise or fall) and week",
+     ["duoarea"])
+no_conv = [a for a in AREAS if not CONVERGED[a]]
+print(f"gold_gas_curves: {len(curve_rows)} rows, {len(AREAS) - len(no_conv)} areas"
+      + (f"; left out for no convergence: {', '.join(no_conv)}" if no_conv else ""))
+
+fig = make_subplots(rows=3, cols=3, shared_xaxes=True, shared_yaxes=True, vertical_spacing=0.09, horizontal_spacing=0.04,
+                    subplot_titles=[f"{AREAS[a][0]} ({pp(AREA_GAP[a])})" for a in AREAS])
+for i, a in enumerate(AREAS):
+    r, c = i // 3 + 1, i % 3 + 1
+    if not CONVERGED[a]:
+        fig.add_annotation(text="no convergence", x=HORIZON / 2, y=0.5, showarrow=False, font=dict(color=MUTED), row=r, col=c)
+        continue
+    rise, fall = CURVES[a]
+    fig.add_scatter(x=weeks, y=rise, name="rise", line=dict(color=NEG, width=1.8), showlegend=i == 0,
+                    hovertemplate="week %{x}: %{y:.0%}<extra>rise</extra>", row=r, col=c)
+    fig.add_scatter(x=weeks, y=fall, name="fall", line=dict(color=POS, width=1.8), showlegend=i == 0,
+                    hovertemplate="week %{x}: %{y:.0%}<extra>fall</extra>", row=r, col=c)
+    fig.add_vline(x=GAP_WEEK, line=dict(color=AXIS, dash="dash", width=1), row=r, col=c)
+fig.update_yaxes(tickformat=".0%")
+fig.update_annotations(font_size=12)
+fig.update_layout(title=f"Rise vs fall pass-through by area: rises ahead at week {GAP_WEEK} in {VERDICT.n_faster} of "
+                        f"{VERDICT.n_areas}")
+overshoot = any(max(CURVES[a][0].max(), CURVES[a][1].max()) > 1.02 for a in conv)
+show(fig, height=720, subtitle="Share of the long-run pump move reached by each week after a 10-cent wholesale step. "
+                               "In brackets: rise minus fall at week 2, in percentage points."
+                               + ("<br>Above 100%: the simulated pump move overshoots its long-run level and drifts back slowly."
+                                  if overshoot else ""))
+AREA_CURVE_FIG = fig
+
+
+def area_weeks(a):
+    if not CONVERGED[a]:
+        return {k: "no convergence" for k in ("rise 50%", "fall 50%", "rise 90%", "fall 90%")}
+    rise, fall = CURVES[a]
+    return {f"{d} {int(lv * 100)}%": fmt_weeks(passthrough.weeks_to(c, lv))
+            for lv in (0.5, 0.9) for d, c in (("rise", rise), ("fall", fall))}
+
+
+area_tab = pd.DataFrame([{"area": AREAS[a][0], "duoarea": a, "weeks fitted": REF[a].n,
+                          "long run (cents per 10)": round(LONG_RUN[a].phi * 10, 2), **area_weeks(a),
+                          "gap at week 2": pp(AREA_GAP[a]), "rise faster": bool(AREA_GAP[a] > 0),
+                          "fall ahead, first week after 2": (str(fall_ahead_from(*CURVES[a]) or "never") if CONVERGED[a]
+                                                             else "no convergence")} for a in AREAS])
+table(area_tab)
+print("Stability by half (each half fits its own long run with the same L; only the US-average row enters the verdict):")
+table(stab.assign(gap=stab["gap"].map(pp)))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **MLflow.** One parent run holds L, the engine, the verdict and the curve charts; one child run per area holds
+# MAGIC its coefficients, its number of weeks and its R-squared. The US-average model is logged as a small Python model:
+# MAGIC give it a wholesale `shock` (in dollars) and a `horizon` (in weeks) and it returns the pass-through curve. On
+# MAGIC Databricks it is registered in Unity Catalog as `gas_passthrough`; locally registration is skipped.
+
+# COMMAND ----------
+
+try:
+    import mlflow
+    import mlflow.pyfunc
+    from mlflow.models import infer_signature
+except ImportError:
+    mlflow = None
+    print("mlflow not installed here: runs not logged")
+
+if mlflow is not None:
+    class GasPassthroughModel(mlflow.pyfunc.PythonModel):
+        """Rows of (shock, horizon) in, the share of the long-run pump move by week out (one block per row)."""
+
+        def __init__(self, coef, lags, phi):
+            self.coef, self.lags, self.phi = dict(coef), int(lags), float(phi)
+
+        def predict(self, context, model_input, params=None):
+            import passthrough as pt
+            out = []
+            for i, row in enumerate(model_input.itertuples(index=False)):
+                c = pt.simulate_curve(self.coef, self.lags, self.phi, float(row.shock), int(row.horizon))
+                out.append(pd.DataFrame({"input_row": i, "week": np.arange(len(c)), "share": c}))
+            return pd.concat(out, ignore_index=True)
+
+    if ON_DATABRICKS:
+        mlflow.set_tracking_uri("databricks")
+        user = spark.sql("SELECT current_user()").first()[0]
+        mlflow.set_experiment(f"/Users/{user}/consumer_goods_passthrough")
+    else:
+        os.environ.setdefault("MLFLOW_ALLOW_FILE_STORE", "true")  # local runs only; Databricks tracks the run
+        mlflow.set_tracking_uri("file:" + os.path.abspath("mlruns_local"))
+        mlflow.set_experiment("consumer_goods_passthrough")
+
+    with mlflow.start_run(run_name=f"gas_passthrough_L{L}") as parent:
+        mlflow.log_params({"L": L, "engine": ENGINE, "lag_rule": "lowest BIC, L in 1..8, NUS weeks before 2010-01-01",
+                           "shock_usd": SHOCK, "horizon_weeks": HORIZON, "gap_week": GAP_WEEK, "areas_needed": 7,
+                           "hf_revision": HF_SHA, "verdict_passed": VERDICT.passed, "verdict_n_faster": VERDICT.n_faster,
+                           "verdict_n_areas": VERDICT.n_areas, "verdict_halves_same_sign": VERDICT.halves_same_sign})
+        metrics = {"verdict_n_faster": VERDICT.n_faster, "half_gap_before_2010": HALF_GAP[0],
+                   "half_gap_2010_on": HALF_GAP[1], "nus_long_run_cents_per_10": lr_cents}
+        if MAX_REL_DIFF is not None:
+            metrics["max_rel_coef_diff_spark_vs_numpy"] = MAX_REL_DIFF
+        if CONVERGED["NUS"]:
+            metrics.update({f"nus_weeks_to_{int(lv * 100)}_{d}": w for (d, lv), w in wk.items() if w is not None})
+        mlflow.log_metrics({k: float(v) for k, v in metrics.items() if v == v})
+        mlflow.log_figure(US_CURVE_FIG, "us_passthrough_curves.html")
+        mlflow.log_figure(AREA_CURVE_FIG, "area_passthrough_curves.html")
+        mlflow.log_text(bic_tab.to_csv(index=False), "lag_choice_bic.csv")
+        mlflow.log_text(stab.to_csv(index=False), "stability_by_half.csv")
+
+        for a in AREAS:
+            with mlflow.start_run(run_name=f"area_{a}", nested=True):
+                mlflow.log_params({"duoarea": a, "area_name": AREAS[a][0], "L": L, "engine": ENGINE,
+                                   "converges": CONVERGED[a]})
+                m = {"n": REF[a].n, "r2": r_squared(a), "phi": LONG_RUN[a].phi, "alpha": LONG_RUN[a].alpha,
+                     "ect_1": COEF[a]["ect_1"], "gap_week2": AREA_GAP[a]}
+                mlflow.log_metrics({k: float(v) for k, v in m.items() if v == v})
+                coef_csv = pd.DataFrame({"term": FEATS, "coef": [COEF[a][c] for c in FEATS],
+                                         "numpy_coef": [REF[a].coef[c] for c in FEATS],
+                                         "numpy_se": [REF[a].se[c] for c in FEATS]})
+                mlflow.log_text(coef_csv.to_csv(index=False), f"coefficients_{a}.csv")
+
+        model = GasPassthroughModel(COEF["NUS"], L, LONG_RUN["NUS"].phi)
+        example = pd.DataFrame({"shock": [SHOCK, -SHOCK], "horizon": [HORIZON, HORIZON]})
+        log_kw = dict(python_model=model, code_paths=[os.path.abspath("passthrough.py")],
+                      signature=infer_signature(example, model.predict(None, example)), input_example=example)
+        log_kw["name" if int(mlflow.__version__.split(".")[0]) >= 3 else "artifact_path"] = "gas_passthrough"
+        if ON_DATABRICKS:
+            reg_name = f"{CATALOG}.{SCHEMA}.gas_passthrough"
+            mlflow.set_registry_uri("databricks-uc")
+            try:
+                info = mlflow.pyfunc.log_model(registered_model_name=reg_name, **log_kw)
+                print(f"registered {reg_name} version {getattr(info, 'registered_model_version', '?')}")
+            except Exception as e:  # noqa: BLE001  (Free Edition or a missing UC grant must not stop the notebook)
+                print(f"registration of {reg_name} failed ({type(e).__name__}: {str(e)[:160]}); model logged unregistered")
+                info = mlflow.pyfunc.log_model(**log_kw)
+        else:
+            info = mlflow.pyfunc.log_model(**log_kw)
+            print("local run: model logged, registration skipped (Unity Catalog only)")
+        back = mlflow.pyfunc.load_model(info.model_uri).predict(pd.DataFrame({"shock": [SHOCK], "horizon": [HORIZON]}))
+        assert np.allclose(back["share"].to_numpy(), nus_rise), "the logged model does not reproduce the US rise curve"
+    print(f"MLflow parent run {parent.info.run_id}: {len(AREAS)} child runs; logged model reproduces the US curve")

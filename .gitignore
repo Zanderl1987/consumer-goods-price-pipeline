@@ -14,3 +14,4 @@ storage/**/*.csv
 storage/**/*.json
 storage/logs/
 logs/
+mlruns_local/
