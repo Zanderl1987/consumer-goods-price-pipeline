@@ -634,6 +634,20 @@ table(fit_tab.round(4))
 SHOCK, HORIZON, GAP_WEEK = 0.10, 26, 2
 
 
+def pp(x):
+    return "n/a (no convergence)" if x != x else f"{x * 100:+.1f} pp"
+
+
+def fall_ahead_from(rise, fall):
+    later = [w for w in range(GAP_WEEK + 1, HORIZON) if fall[w] > rise[w]]
+    return later[0] if later else None
+
+
+def fall_90_first(rise, fall):
+    r90, f90 = passthrough.weeks_to(rise, 0.9), passthrough.weeks_to(fall, 0.9)
+    return f90 is not None and (r90 is None or f90 < r90)
+
+
 def converges(coef, phi):
     return -2 < coef["ect_1"] < 0 and phi > 0
 
@@ -649,12 +663,13 @@ for a in AREAS:
     rise, fall, gap = week2_gap(COEF[a], LONG_RUN[a].phi)
     CURVES[a], AREA_GAP[a], CONVERGED[a] = (rise, fall), gap, converges(COEF[a], LONG_RUN[a].phi)
 
-stab_rows = []
+stab_rows, HALF_FITS = [], {}
 for a in AREAS:
     for half, part in [("before 2010", FRAMES[a][FRAMES[a]["obs_date"] < "2010-01-01"]),
                        ("2010 on", FRAMES[a][FRAMES[a]["obs_date"] >= "2010-01-01"])]:
         X, y, lr = passthrough.ecm_frame(part[["retail", "wholesale"]], L)
         f = passthrough.ols(X, y)
+        HALF_FITS[a, half] = (f, lr, X)
         stab_rows.append({"duoarea": a, "area": AREAS[a][0], "half": half, "weeks": f.n,
                           "converges": converges(f.coef, lr.phi), "gap": week2_gap(f.coef, lr.phi)[2]})
 stab = pd.DataFrame(stab_rows)
@@ -663,8 +678,26 @@ HALF_GAP = (float(nus_halves["before 2010"]), float(nus_halves["2010 on"]))
 VERDICT = passthrough.asymmetry_verdict(AREA_GAP, HALF_GAP, need=7)
 
 
-def pp(x):
-    return "n/a (no convergence)" if x != x else f"{x * 100:+.1f} pp"
+def gap_uncertainty(fit, lr, X, draws=2000, seed=0):
+    """90% interval and P(gap > 0) for the week-2 gap, drawing coefficients from N(beta, OLS covariance)."""
+    cols = list(X.columns)
+    a = X.to_numpy(float)
+    cov = fit.rss / (fit.n - fit.k) * np.linalg.pinv(a.T @ a)
+    beta = np.array([fit.coef[c] for c in cols])
+    gaps = []
+    for b in np.random.default_rng(seed).multivariate_normal(beta, cov, size=draws):
+        coef = dict(zip(cols, b))
+        rise = passthrough.simulate_curve(coef, L, lr.phi, +SHOCK, GAP_WEEK + 1)
+        fall = passthrough.simulate_curve(coef, L, lr.phi, -SHOCK, GAP_WEEK + 1)
+        gaps.append(rise[GAP_WEEK] - fall[GAP_WEEK])
+    gaps = np.array(gaps)
+    return float(np.quantile(gaps, 0.05)), float(np.quantile(gaps, 0.95)), float((gaps > 0).mean())
+
+
+HALF_CI = {half: gap_uncertainty(*HALF_FITS["NUS", half]) for half in ("before 2010", "2010 on")}
+for half, (lo, hi, p_pos) in HALF_CI.items():
+    print(f"US-average week-2 gap, {half}: 90% interval {pp(lo)} to {pp(hi)}, P(gap > 0) = {p_pos:.2f} "
+          "(2,000 coefficient draws from the half's OLS covariance, seed 0)")
 
 
 reasons = []
@@ -674,25 +707,29 @@ if VERDICT.n_faster < 7:
 if not VERDICT.halves_same_sign:
     reasons.append(f"the US-average gap does not keep its sign across the halves (before 2010 {pp(HALF_GAP[0])}, "
                    f"2010 on {pp(HALF_GAP[1])})")
+
+
+def describe_half(half):
+    lo, hi, p_pos = HALF_CI[half]
+    zero = ", about zero" if lo < 0 < hi else ""
+    label = half if half == "before 2010" else "from 2010 on"
+    return f"{pp(HALF_GAP[0 if half == 'before 2010' else 1])} {label} (90% interval {pp(lo)} to {pp(hi)}, P(gap > 0) {p_pos:.2f}{zero})"
+
+
+pre_zero, post_zero = [HALF_CI[h][0] < 0 < HALF_CI[h][1] for h in ("before 2010", "2010 on")]
+cross = fall_ahead_from(*CURVES["NUS"]) if CONVERGED["NUS"] else None
 if VERDICT.passed:
-    headline = "Rockets and feathers: FOUND"
-    sentence = (f"Two weeks after a wholesale move, more of a rise than of a fall had reached the pump in {VERDICT.n_faster} of "
-                f"{VERDICT.n_areas} areas (the rule needs 7), and the US-average gap has the same sign before 2010 "
-                f"({pp(HALF_GAP[0])}) and from 2010 on ({pp(HALF_GAP[1])}).")
+    headline = "Pre-registered test: passed, narrowly" if (pre_zero or post_zero) else "Pre-registered test: passed"
+    lead = (f"Rises lead falls only through week {cross - 1}: " if cross is not None else "")
+    where = (" So the asymmetry shows up from 2010 on, not before." if pre_zero and not post_zero
+             else " So the asymmetry shows up before 2010, not after." if post_zero and not pre_zero else "")
+    sentence = (lead + f"at week {GAP_WEEK}, more of a rise than of a fall had reached the pump in {VERDICT.n_faster} of "
+                f"{VERDICT.n_areas} areas (the rule needs 7). The US-average gap is {describe_half('before 2010')} and "
+                f"{describe_half('2010 on')}." + where)
 else:
     headline = "Rockets and feathers: the pre-registered test FAILED"
     sentence = ("The asymmetry is not established by the rule fixed before fitting: " + "; and ".join(reasons) + ". "
                 "The rule is not changed after seeing this result.")
-
-
-def fall_ahead_from(rise, fall):
-    later = [w for w in range(GAP_WEEK + 1, HORIZON) if fall[w] > rise[w]]
-    return later[0] if later else None
-
-
-def fall_90_first(rise, fall):
-    r90, f90 = passthrough.weeks_to(rise, 0.9), passthrough.weeks_to(fall, 0.9)
-    return f90 is not None and (r90 is None or f90 < r90)
 
 
 conv = [a for a in AREAS if CONVERGED[a]]
@@ -700,7 +737,6 @@ n_fall_first = sum(fall_90_first(*CURVES[a]) for a in conv)
 after = ""
 if CONVERGED["NUS"]:
     nr, nf = CURVES["NUS"]
-    cross = fall_ahead_from(nr, nf)
     after = ((f"After week {GAP_WEEK} the curves cross: in the US average a fall is further along than a rise from week {cross} on"
               if cross is not None else f"In the US average a rise stays ahead of a fall through week {HORIZON - 1}")
              + f" (week 8: {nf[8]:.0%} of a fall vs {nr[8]:.0%} of a rise), and in {n_fall_first} of {len(conv)} areas a fall "
@@ -728,13 +764,26 @@ nus_rise, nus_fall = CURVES["NUS"]
 wk = {(d, lv): passthrough.weeks_to(c, lv) for d, c in [("rise", nus_rise), ("fall", nus_fall)] for lv in (0.5, 0.9)}
 lr_cents = LONG_RUN["NUS"].phi * 10
 if CONVERGED["NUS"]:
-    tiles([("10-cent rise: 50% at the pump", fmt_weeks(wk["rise", 0.5]), "weeks after the move (0 = same week)"),
-           ("10-cent fall: 50% at the pump", fmt_weeks(wk["fall", 0.5]), "weeks after the move"),
-           ("10-cent rise: 90% at the pump", fmt_weeks(wk["rise", 0.9]), f"weeks after the move ({HORIZON} simulated)"),
-           ("10-cent fall: 90% at the pump", fmt_weeks(wk["fall", 0.9]), f"weeks after the move ({HORIZON} simulated)"),
+    tiles([("10-cent rise: 50% at the pump", fmt_weeks(wk["rise", 0.5]), f"weeks after the move (0 = same week), of {lr_cents:.1f} cents"),
+           ("10-cent fall: 50% at the pump", fmt_weeks(wk["fall", 0.5]), f"weeks after the move, of {lr_cents:.1f} cents"),
+           ("10-cent rise: 90% at the pump", fmt_weeks(wk["rise", 0.9]), f"weeks after the move ({HORIZON} simulated), of {lr_cents:.1f} cents"),
+           ("10-cent fall: 90% at the pump", fmt_weeks(wk["fall", 0.9]), f"weeks after the move ({HORIZON} simulated), of {lr_cents:.1f} cents"),
            ("long-run pass-through", f"{lr_cents:.1f} cents", "of a 10-cent wholesale move (phi x 10)")])
     print(f"US average: weeks to 50% rise/fall {fmt_weeks(wk['rise', 0.5])}/{fmt_weeks(wk['fall', 0.5])}, "
           f"90% rise/fall {fmt_weeks(wk['rise', 0.9])}/{fmt_weeks(wk['fall', 0.9])}, long run {lr_cents:.2f} cents per 10")
+    ect = COEF["NUS"]["ect_1"]
+    half_life = math.log(0.5) / math.log(1 + ect)
+    half_r90 = {}
+    for half in ("before 2010", "2010 on"):
+        f, lr, _ = HALF_FITS["NUS", half]
+        r90 = passthrough.weeks_to(passthrough.simulate_curve(f.coef, L, lr.phi, +SHOCK, HORIZON), 0.9)
+        half_r90[half] = f"{r90} weeks" if r90 is not None else f"not within {HORIZON} weeks"
+    tail = (f"Why a rise is slow to finish: the pull back to the long run is weak (ect_1 = {ect:.3f}, so whatever gap "
+            f"is left halves only every {half_life:.0f} weeks), and 100% here means the full long-run move of "
+            f"{lr_cents:.1f} cents, more than the 10-cent wholesale step. Refitted with each half's own long run, a rise "
+            f"reaches 90% in {half_r90['before 2010']} before 2010 and {half_r90['2010 on']} from 2010 on.")
+    html(f"<p style='font-family:system-ui,sans-serif;font-size:14px;color:{INK2};max-width:900px'>{tail}</p>")
+    print(tail)
 else:
     tiles([("US average", "no convergence", "ect_1 outside (-2, 0) or phi <= 0"),
            ("long-run pass-through", f"{lr_cents:.1f} cents", "of a 10-cent wholesale move (phi x 10)")])
