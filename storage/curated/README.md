@@ -17,7 +17,7 @@ size_categories:
 # Consumer Goods Price Pipeline — Full Curated Snapshot
 
 A dataset of consumer-facing retail prices, government price indexes, and commodity
-prices covering **31 tables** and **3,261,065 rows**.
+prices covering **31 tables** and **3,268,314 rows**.
 
 ## Data Sources
 
@@ -82,7 +82,7 @@ Full source, tests, and architecture docs: https://github.com/Zanderl1987/consum
 - **Generated**: 2026-12-05
 - **Pipeline**: consumer-goods-price-pipeline (https://github.com/Zanderl1987/consumer-goods-price-pipeline)
 - **Tables**: 31
-- **Total Rows**: 3,261,065
+- **Total Rows**: 3,268,314
 - **Total Size**: 63.2 MB
 
 ## License
