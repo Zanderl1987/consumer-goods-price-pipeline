@@ -218,4 +218,4 @@ RETURN SELECT MIN(week) FROM {catalog}.{schema}.gold_gas_curves c
 Also create a view `v_gas_dashboard` (area name, date, retail, wholesale, spread) and demo `SELECT passthrough_weeks('NUS', 'fall', 0.9)`.
 - [ ] **Step 2: Closing section** "What the data does and doesn't say": the verdict, the long-run pass-through, the CPI/PPI and pink-sheet limits, the farm-panel caveat, and the ERS price-spread extension.
 - [ ] **Step 3: Full smoke run** with PNGs; look at every PNG by eye. Then `C:\ProgramData\anaconda3\python.exe -m pytest tests -v`. Expected: all pass.
-- [ ] **Step 4: Commit.** Then **ask the user before pushing** (public repo). After the push, update the Databricks Git folder (`databricks repos update` for `/Repos/zander.s.luke@gmail.com/consumer-goods-price-pipeline`, with `MSYS_NO_PATHCONV=1` in Git Bash) and tell the user to Run all on Serverless.
+- [ ] **Step 4: Commit.** Then **ask the user before pushing** (public repo). After the push, update the Databricks Git folder (`databricks repos update` for `/Repos/<me>/consumer-goods-price-pipeline`, with `MSYS_NO_PATHCONV=1` in Git Bash) and tell the user to Run all on Serverless.
