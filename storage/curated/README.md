@@ -17,7 +17,7 @@ size_categories:
 # Consumer Goods Price Pipeline — Full Curated Snapshot
 
 A dataset of consumer-facing retail prices, government price indexes, and commodity
-prices covering **30 tables** and **2,963,076 rows**.
+prices covering **31 tables** and **3,261,065 rows**.
 
 ## Data Sources
 
@@ -25,7 +25,7 @@ prices covering **30 tables** and **2,963,076 rows**.
 |---|---|---|
 | Retail Prices | 7 | Kroger, Open Food Facts, USDA AMS, Statistics Canada, CMS drug pricing |
 | Government Price Indexes | 7 | BLS CPI/PPI/Average Price, FRED, Eurostat HICP, OECD CPI |
-| Commodity Prices | 12 | FAO, World Bank Pink Sheet, IMF, WFP, USDA prices paid/received, FEWS NET |
+| Commodity Prices | 13 | FAO, World Bank Pink Sheet, IMF, WFP, USDA prices paid/received, FEWS NET |
 
 ## Attribution
 
@@ -44,7 +44,7 @@ from datasets import load_dataset
 ds = load_dataset("ZanderL1337/consumer-goods-price-pipeline", trust_remote_code=True)
 
 # Load specific table
-df = ds["bls_avg_prices"].to_pandas()
+df = ds["afdc_station_counts"].to_pandas()
 ```
 
 Or load individual parquet files directly:
@@ -79,11 +79,11 @@ Full source, tests, and architecture docs: https://github.com/Zanderl1987/consum
 
 ## Build Info
 
-- **Generated**: 2026-09-05
+- **Generated**: 2026-12-05
 - **Pipeline**: consumer-goods-price-pipeline (https://github.com/Zanderl1987/consumer-goods-price-pipeline)
-- **Tables**: 30
-- **Total Rows**: 2,963,076
-- **Total Size**: 59.5 MB
+- **Tables**: 31
+- **Total Rows**: 3,261,065
+- **Total Size**: 63.2 MB
 
 ## License
 
