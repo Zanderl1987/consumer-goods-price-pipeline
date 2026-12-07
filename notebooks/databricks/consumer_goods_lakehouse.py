@@ -190,6 +190,57 @@ def tiles(items):
     html(f"<div style='display:flex;flex-wrap:wrap;gap:12px;font-family:system-ui,sans-serif'>{cells}</div>")
 
 
+# ---- Tufte sparkline tables: word-sized lines inside a table, numbers beside them ----
+GLANCE_CSS = (
+    "<style>.gl{font-family:system-ui,-apple-system,'Segoe UI',sans-serif;font-size:13px;color:" + INK + ";"
+    "border-collapse:collapse;font-variant-numeric:tabular-nums;margin:4px 0 12px}"
+    ".gl th{font-weight:600;color:" + INK2 + ";text-align:right;padding:4px 0 4px 18px;"
+    "border-bottom:1px solid " + AXIS + "}"
+    ".gl td{text-align:right;padding:3px 0 3px 18px;vertical-align:middle}"
+    ".gl th:first-child,.gl td:first-child{text-align:left;padding-left:0}"
+    ".gl td.sp{padding-left:14px}.gl .mut{color:" + MUTED + "}"
+    ".gl tr.grp td{padding-top:10px;font-weight:600;color:" + INK2 + ";text-align:left}"
+    ".glcap{font-family:system-ui,sans-serif;font-size:12px;color:" + INK2 + ";margin:0 0 4px}</style>")
+
+
+def spark_svg(values, w=130, h=22, color=MUTED, accent=None):
+    """A sparkline: the series as a thin line, the middle half of its values as a faint band (the
+    'normal range'), and the latest value as a dot. No axes: the table cells beside it carry the numbers."""
+    v = np.asarray(values, dtype=float)
+    v = v[np.isfinite(v)]
+    if len(v) < 2:
+        return ""
+    lo, hi = float(v.min()), float(v.max())
+    span = (hi - lo) or 1.0
+
+    def y(val):
+        return h - 2.5 - (val - lo) / span * (h - 5)
+
+    xs = np.linspace(1.5, w - 3.5, len(v))
+    q1, q3 = np.percentile(v, [25, 75])
+    pts = " ".join(f"{a:.1f},{y(b):.1f}" for a, b in zip(xs, v))
+    return (f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}" style="vertical-align:middle">'
+            f'<rect x="0" y="{y(q3):.1f}" width="{w}" height="{max(y(q1) - y(q3), 0.5):.1f}" '
+            f'fill="{GRID}" opacity="0.7"/>'
+            f'<polyline points="{pts}" fill="none" stroke="{color}" stroke-width="1.2" stroke-linejoin="round"/>'
+            f'<circle cx="{xs[-1]:.1f}" cy="{y(v[-1]):.1f}" r="2.3" fill="{accent or PALETTE[0]}"/></svg>')
+
+
+def glance(headers, rows, caption=None):
+    """Render a sparkline table. rows: lists of cell HTML; a row given as a plain string is a group label."""
+    body = "".join(f'<tr class="grp"><td colspan="{len(headers)}">{r}</td></tr>' if isinstance(r, str)
+                   else "<tr>" + "".join(f'<td class="sp">{c}</td>' if str(c).startswith("<svg") else f"<td>{c}</td>"
+                                         for c in r) + "</tr>" for r in rows)
+    cap = f'<div class="glcap">{caption}</div>' if caption else ""
+    html(GLANCE_CSS + cap + '<table class="gl"><tr>' + "".join(f"<th>{x}</th>" for x in headers) + "</tr>"
+         + body + "</table>")
+
+
+def pct_cell(x, digits=0):
+    """A signed percent change in text ink: the sign carries direction, so color is not needed."""
+    return "&ndash;" if x is None or not np.isfinite(x) else f"{x:+.{digits}%}"
+
+
 
 # ---- what to study: gas areas and their wholesale series; farm-to-shelf pairs ----
 AREAS: dict[str, tuple[str, str]] = {
@@ -420,6 +471,71 @@ fs = sql("""
 table(fs)
 assert (fs["months"] == fs["distinct_months"]).all(), "gold_farm_shelf has duplicate months"
 assert set(fs["pair"]) == set(PAIRS) - set(few["pair"]), "gold_farm_shelf pairs differ from the >= 48-point rule"
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### At a glance
+# MAGIC Every series in gold, one row each. The sparkline is the last ten years (the faint band is the middle half of
+# MAGIC those values, the dot is the latest); the numbers beside it are the latest value and its change over one year.
+# MAGIC For groceries the farm and shelf lines sit side by side, so the reader can see whether the shelf followed the farm.
+
+# COMMAND ----------
+
+TEN_YEARS = gas["obs_date"].max() - pd.DateOffset(years=10)
+rows_ = ["Gasoline, USD per gallon (weekly)"]
+for duoarea, (area_name, _) in AREAS.items():
+    g = gas[(gas["duoarea"] == duoarea) & (gas["obs_date"] >= TEN_YEARS)].set_index("obs_date").sort_index()
+    if g.empty:
+        continue
+    last = g.iloc[-1]
+    yr_ago = g["retail"].asof(g.index[-1] - pd.DateOffset(years=1))
+    rows_.append([area_name, spark_svg(g["retail"].values), f"${last['retail']:.2f}", pct_cell(last["retail"] / yr_ago - 1),
+                  spark_svg(g["spread"].values, accent=PALETTE[2]), f"${last['spread']:.2f}", f"${g['spread'].mean():.2f}"])
+glance(["Area", "Pump price", "Latest", "1-yr change", "Spread over wholesale", "Latest", "10-yr mean"], rows_,
+       caption=f"Latest week: {gas['obs_date'].max():%Y-%m-%d}. Spread = pump minus the prior week's wholesale.")
+
+fsd = sql("SELECT obs_month, pair, farm_price, retail_price FROM {gold_farm_shelf} ORDER BY obs_month").toPandas()
+fsd["obs_month"] = pd.to_datetime(fsd["obs_month"])
+rows_ = ["Groceries, farm price received and shelf price (monthly)"]
+for pair in sorted(fsd["pair"].unique()):
+    g = fsd[(fsd["pair"] == pair) & (fsd["obs_month"] >= TEN_YEARS)].set_index("obs_month")
+    if len(g) < 13:
+        continue
+    yr = g.index[-1] - pd.DateOffset(years=1)
+    rows_.append([pair, spark_svg(g["farm_price"].values, accent=PALETTE[1]),
+                  pct_cell(g["farm_price"].iloc[-1] / g["farm_price"].asof(yr) - 1),
+                  spark_svg(g["retail_price"].values), f"${g['retail_price'].iloc[-1]:.2f}",
+                  pct_cell(g["retail_price"].iloc[-1] / g["retail_price"].asof(yr) - 1), f"{g.index[-1]:%Y-%m}"])
+glance(["Item", "Farm price", "1-yr change", "Shelf price", "Latest", "1-yr change", "Through"], rows_,
+       caption="Farm prices are in the unit USDA reports, so compare their shapes and changes, not their levels.")
+
+# COMMAND ----------
+
+# The spread by region as small multiples on one scale: where the pump keeps the most over wholesale, and
+# whether that margin has widened. The dotted line in each panel is the US average, for reference.
+sp = gas.assign(month=gas["obs_date"].dt.to_period("M").dt.to_timestamp()).groupby(["duoarea", "month"])["spread"].mean()
+regions = [a for a in AREAS if a != "NUS"]
+n_cols = 4
+n_rows = -(-len(regions) // n_cols)
+fig = make_subplots(rows=n_rows, cols=n_cols, shared_xaxes=True, shared_yaxes=True, vertical_spacing=0.12,
+                    horizontal_spacing=0.025, subplot_titles=[AREAS[a][0] for a in regions])
+us_sp = sp.loc["NUS"]
+for i, a in enumerate(regions):
+    r, c = divmod(i, n_cols)
+    s_ = sp.loc[a]
+    fig.add_scatter(x=us_sp.index, y=us_sp.values, mode="lines", line=dict(color=MUTED, width=1, dash="dot"),
+                    showlegend=False, hoverinfo="skip", row=r + 1, col=c + 1)
+    fig.add_scatter(x=s_.index, y=s_.values, mode="lines", line=dict(color=PALETTE[0], width=1.4), showlegend=False,
+                    hovertemplate="%{x|%b %Y}: $%{y:.2f}<extra>" + AREAS[a][0] + "</extra>", row=r + 1, col=c + 1)
+    fig.add_annotation(x=s_.index[-1], y=s_.iloc[-1], text=f"${s_.iloc[-1]:.2f}", showarrow=False, xanchor="left",
+                       xshift=3, font=dict(size=10, color=INK2), row=r + 1, col=c + 1)
+fig.update_annotations(font=dict(size=11, color=INK2), selector=dict(yref="paper"))
+fig.update_yaxes(tickprefix="$", showgrid=False, matches="y", rangemode="tozero")
+fig.update_xaxes(nticks=4, tickformat="%Y", showgrid=False)
+fig.update_layout(title="Pump price minus wholesale, by region, monthly mean")
+show(fig, height=180 * n_rows + 140, subtitle="Same scale in every panel. Dotted line: US average. End label: latest month. "
+                                             "The spread covers taxes, distribution and the station's margin.")
 
 # COMMAND ----------
 
