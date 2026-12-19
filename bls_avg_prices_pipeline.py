@@ -9,6 +9,8 @@ to a true "price" (vs an index) for everyday consumer goods.
 
 Uses API v2 if BLS_API_KEY is in .env, else v1 (no key, free).
 Register free at https://data.bls.gov/registrationEngine/ to get a v2 key.
+The keyless bulk flat files need BLS_CONTACT_EMAIL in .env (BLS requires a
+contact address in the User-Agent); without it the run falls back to the API.
 
 CLI:
   python bls_avg_prices_pipeline.py             # incremental (last 2 years)
@@ -50,7 +52,10 @@ AP_FLATFILE_URLS = {
     "household_fuels": "https://download.bls.gov/pub/time.series/ap/ap.data.1.HouseholdFuels",
     "gasoline":        "https://download.bls.gov/pub/time.series/ap/ap.data.2.Gasoline",
 }
-AP_FLATFILE_HEADERS = {"User-Agent": "consumer-goods-price-pipeline research (contact: zander.s.luke@gmail.com)"}
+# download.bls.gov refuses requests whose User-Agent has no contact address.
+# The address is kept in .env so it isn't published with the code.
+BLS_CONTACT_EMAIL = os.environ.get("BLS_CONTACT_EMAIL", "")
+AP_FLATFILE_HEADERS = {"User-Agent": f"consumer-goods-price-pipeline research (contact: {BLS_CONTACT_EMAIL})"}
 
 OUTPUT_DIR = os.path.join("storage", "raw", "bls", "avg_prices")
 REQUEST_INTERVAL = 1.5
@@ -206,6 +211,9 @@ def fetch_avg_prices_flatfile():
     of the quota-limited timeseries API. Downloads each distinct flat file
     (food / gasoline / household_fuels) once. Returns a DataFrame matching
     parse_series()'s schema, or an empty DataFrame on total failure."""
+    if not BLS_CONTACT_EMAIL:
+        print("  BLS_CONTACT_EMAIL is not set in .env; download.bls.gov needs a contact address. Skipping flat files.")
+        return pd.DataFrame()
     meta = {sid: (item, unit, ffkey) for sid, item, unit, ffkey in AVG_PRICE_SERIES}
     wanted_by_file = {}
     for sid, (item, unit, ffkey) in meta.items():
